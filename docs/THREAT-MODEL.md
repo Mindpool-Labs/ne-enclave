@@ -114,7 +114,7 @@ What the runtime is trying to protect, as it exists today.
 |---|---|---|
 | Customer agent code and data (in-memory, in-transit) | High | In `standard`, in-memory data is visible to the trusted host operator. In `confidential-azure` Preview, the outer Azure CVM supplies SEV-SNP memory encryption; OpenShell isolation inside the CVM remains shared-kernel (§4/§9). |
 | Audit event chain | High (tamper-evidence required) | Protected by the signed Merkle chain, §5/§7 (T5). |
-| Runtime audit signing key | High | Ed25519 keypair generated on the host at first run, persisted private-key `0600` under the state dir, and loaded on subsequent runs; the public half is inlined in every event so verifiers need no out-of-band key — `crates/ne-supervisor/src/audit.rs`. **Not** embedded in deployment artifacts (it is generated locally). There is **no rotation today**: the protocol can accommodate a later rotation without invalidating prior entries, but none is performed (key rotation is a future capability). |
+| Runtime audit signing key | High | Ed25519 keypair generated on the host at first run, persisted private-key `0600` under the state dir, and loaded on subsequent runs; the public half is inlined in every event — `crates/ne-supervisor/src/audit.rs`. The inlined key lets a verifier check **internal consistency** of a chain; it does not establish **who** signed it. A verifier that needs signer authenticity must pin the expected public key out-of-band (see §7 T5). The key lives on the trusted host: an operator who holds it can sign new or rewritten content, so signatures protect against parties without the key, not against the host operator. **Not** embedded in deployment artifacts (it is generated locally). There is **no rotation today**: the protocol can accommodate a later rotation without invalidating prior entries, but none is performed (key rotation is a future capability). |
 | Operator credentials | High | Host-side operator access. |
 | Image artifacts (guest kernel, rootfs) | Medium | Imported into a supervisor-owned content-addressed store, then re-verified by digest on create and restore before independent staging (§4); may carry upstream CVEs. |
 | Telemetry / event metadata | Medium | Emitted for the security event surface. |
@@ -125,10 +125,11 @@ What the runtime is trying to protect, as it exists today.
 > - **Sealed-snapshot contents** — paused-VM snapshot/restore with a signed manifest is
 >   shipped; the **runtime-side sealed format** (AES-256-GCM + signed `seal.json`
 >   envelope + runtime-local attestation gate + software-fallback KEK) is shipped
->   but is **at-rest / confidentiality-vs-the-operator only** (software-fallback KEK), NOT
->   hardware-protected. The external key-release client is verified only in a
->   local Docker integration topology and does not make a hardware-rooted or
->   GA claim.
+>   but provides **encryption at rest under a host-held key only**. The host operator
+>   who holds the runtime Ed25519 key can derive the KEK and decrypt the artifact, so
+>   this is NOT operator exclusion and NOT hardware-protected. The external key-release
+>   client is verified only in a local Docker integration topology and does not make a
+>   hardware-rooted or GA claim.
 > - **KEKs in an external key-management system** — the verified local
 >   integration keeps the KEK in OpenBao Transit. Vault, cloud KMS, and HSM
 >   backends are not verified.
@@ -160,7 +161,10 @@ to exclude the cloud host operator, while guest root inside that CVM remains tru
 
 **Partially trusted.** The guest agent — used for convenience and liveness, but the host
 **must assume it can lie or be compromised**; the host enforces policy, never the guest.
-Rootfs package content (signed at build, but carries upstream packages). External control
+Guest kernel and rootfs image content: managed images are verified against operator-supplied
+SHA-256 digests on import and again on create, restore, and fork (see "Trusted in `standard`"
+above); they are **not signature-verified today** — image signing by a named signer is a target,
+not a shipped control — and they carry upstream packages. External control
 plane metadata is partially trusted and validated through the versioned
 key-release contract in the tested local topology. Fleet enrollment and
 certificate lifecycle are not implemented or verified.
@@ -213,7 +217,7 @@ The `/dev/sev-guest` `Proof::SevSnp` path (GCP/bare-metal) remains synthetic-tes
 **Sealed snapshots (runtime side) — ◐ Partial / CP- and silicon-gated.** The `ne-seal` crate ships the runtime side of sealed snapshots: an AES-256-GCM chunked-streaming content container, a separate signed `seal.json` envelope (`SealEnvelope`, domain-tagged `ne-enclave-seal-v1`) carrying a `SealingPolicy` + wrapped DEK + a `manifest_canonical_sha256` that binds the seal to its companion `SnapshotManifest` (a seal↔manifest swap fails `BindingMismatch`), and a **runtime-local** attestation gate (`ne_attestation::verify` against the embedded policy) that must pass before the DEK is released. The path is **synthetic-unit-tested** end-to-end, including policy-mismatch denial and binding-mismatch rejection. Honest caveats:
 
 - The shipped local KEK is a **software fallback** (HKDF of the host Ed25519 key). Separately, the runtime-to-external `KeyRelease` contract is verified with native mTLS, PostgreSQL nonce claims, and OpenBao Transit KEK custody in one local Docker topology. **Still unverified:** HashiCorp Vault, cloud KMS, HSM backing, fleet enrollment, certificate lifecycle, audit export, HA, multi-region operation, and production deployment validation.
-- The software-fallback path is **at-rest / confidentiality-vs-the-operator only — NOT hardware-protected.** An insider host operator who holds the runtime Ed25519 key material can derive the KEK and decrypt the artifact; the gate enforces *policy match*, not operator exclusion. It closes "plaintext snapshot at rest," not "operator can read the snapshot."
+- The software-fallback path is **encryption at rest under a host-held key — NOT operator exclusion and NOT hardware-protected.** An insider host operator who holds the runtime Ed25519 key material can derive the KEK and decrypt the artifact; the gate enforces *policy match*, not operator exclusion. It closes "plaintext snapshot at rest," not "operator can read the snapshot."
 - The **hardware-rooted claim** — genuine SEV-SNP evidence gating production key release — is **unclaimed**. The local external-path proof does not validate a production deployment or silicon-rooted KMS claim.
 - Sealed snapshots are wired into the supervisor snapshot path **Linux-gated**; they apply only where the existing snapshot path applies (non-networked workspaces today, §9).
 
@@ -239,7 +243,7 @@ Per-surface, as shipped. Every ✅ cites a code path that exists at the current 
 | Host networking (egress) | Guest network access | Per-workspace netns + TAP + nftables **deny-by-default** egress; guest has no `CAP_NET_ADMIN` to rewrite host policy — `crates/ne-supervisor/src/network.rs` | ✅ |
 | DNS mediation | Name resolution from the guest | Host-controlled resolver / DNS filter mediates guest lookups — `crates/ne-dns-filter/src/lib.rs` | ✅ |
 | Privacy router (LLM egress) | PII / credentials on LLM-bound traffic | Intercepts LLM egress and redacts PII — `crates/ne-privacy-router/{lib,proxy,policy_loader}.rs`. **Limits:** HTTP/1.1 cleartext only, tier-1 regex matching only, request-direction only; NER and HTTPS interception are deferred (see §9). | ◐ |
-| Snapshot artifact and image integrity | Snapshot files on the host filesystem plus managed kernel/rootfs identities | Version-5 `SnapshotManifest` signs the snapshot hashes and both managed image digests (`crates/ne-protocol/src/snapshot.rs`). On restore/fork, `verify_artifact_pinned` (`crates/ne-supervisor/src/snapshot.rs`) pins the Ed25519 signature to the **host's own signing key** (`AuditLog::verifying_key()`) and verifies the memory/vmstate hashes. The supervisor then resolves and hashes the signed image digests through the same managed-image resolver used by cold create, staging independent files before launch. Pre-version-5 manifests, missing images, mutated images, symlinks, and non-regular artifacts fail closed. A self-signed manifest with an attacker key is rejected; the offline `nee snapshot verify` diagnostic remains integrity-only by design. **Limits:** writable-rootfs and networked workspaces cannot be snapshotted; a hostile host root remains trusted; sealed-snapshot confidentiality retains the caveats below. | ◐ |
+| Snapshot artifact and image integrity | Snapshot files on the host filesystem plus managed kernel/rootfs identities | Version-5 `SnapshotManifest` signs the snapshot hashes and both managed image digests (`crates/ne-protocol/src/snapshot.rs`). On restore/fork, `verify_artifact_pinned` (`crates/ne-supervisor/src/snapshot.rs`) pins the Ed25519 signature to the **host's own signing key** (`AuditLog::verifying_key()`) and verifies the memory/vmstate hashes. The supervisor then resolves and hashes the signed image digests through the same managed-image resolver used by cold create, staging independent files before launch. Pre-version-5 manifests, missing images, mutated images, symlinks, and non-regular artifacts fail closed. A self-signed manifest with an attacker key is rejected; the offline `nee snapshot verify` diagnostic remains integrity-only by design. **Limits:** writable-rootfs and networked workspaces cannot be snapshotted; a hostile host root remains trusted; signature verification does not check that the caller owns the snapshot, so same-host cross-tenant restore is not prevented (§7 T2); sealed-snapshot confidentiality retains the caveats below. | ◐ |
 | Runtime supply-chain enforcement | Package installs / dependency fetches at execution time | **Not absorbed into the runtime workspace.** The OSV / OPA / CVSS runtime-supply-chain engine lives in the OpenShell fork and is not wired into `crates/` at this revision. | ⏳ |
 
 ---
@@ -252,7 +256,7 @@ in the shipped runtime.
 | Adversary | Capabilities | Goal | Defended today? |
 |---|---|---|---|
 | **Compromised agent** | Arbitrary code execution in workspace; egress within policy | Escape workspace; exfiltrate; pivot | **Yes** — Firecracker + jailer workspace boundary and deny-by-default egress contain it (§5, §7 T1). |
-| **Malicious tenant** | Workspace-creation rights; worst-case workloads | Cross-tenant access; resource exhaustion | **Partially** — cgroups v2 resource caps apply. Cross-tenant snapshot leakage: snapshots are shipped; the manifest is signed by the host key and hashes all content — a tenant cannot substitute a foreign snapshot without breaking verification. **Fork with identity reset is shipped**: each fork boots in its own jailer chroot with a fresh vsock UDS path and a host-reset hostname/machine-id/RNG, fail-closed on reset failure. Per-fork memory copy cost means snapshot state (in-memory data at capture time) is present in each fork; usage contract is snapshot-a-warm-idle-base (see §7 T2, §9). CoW shared-backend (UFFD) deferred. |
+| **Malicious tenant** | Workspace-creation rights; worst-case workloads | Cross-tenant access; resource exhaustion | **Partially** — cgroups v2 resource caps apply. Snapshot artifact authenticity: the manifest is signed by the host key and hashes all content, so an artifact signed by any other key or altered on disk is rejected. That is authenticity of the artifact, **not tenant authorization**: a genuine host-signed snapshot of another tenant's workspace on the same host passes the signature check, and this runtime ships no tenant-scoped access policy on snapshot/restore/fork (§7 T2, not yet shipped). Which caller may restore which snapshot is enforced by the trusted operator or a higher-layer control plane, not by this runtime. **Fork with identity reset is shipped**: each fork boots in its own jailer chroot with a fresh vsock UDS path and a host-reset hostname/machine-id/RNG, fail-closed on reset failure. Per-fork memory copy cost means snapshot state (in-memory data at capture time) is present in each fork; usage contract is snapshot-a-warm-idle-base (see §7 T2, §9). CoW shared-backend (UFFD) deferred. |
 | **Network attacker** | Position between SDK and API | Eavesdrop; tamper; replay | **Partially** — callers are authenticated via API-key auth (`crates/ne-api/src/auth.rs`); an unauthenticated caller is rejected before it can issue commands. **Wire confidentiality is now defended on the encrypted channel when in-process TLS is deployed** — `crates/ne-api/src/tls.rs` encrypts gRPC and REST; `ApiConfig::guard` prevents a production daemon from silently serving tokens in clear on a non-loopback bind (`crates/ne-api/src/lib.rs`). An on-path attacker cannot eavesdrop a TLS-configured deployment. Loopback-only operator deployments without TLS remain a supported configuration (no external network exposure). **Client impersonation (mTLS) ⏳ Planned** — server-TLS authenticates the server, not the client; client identity is API-key only. |
 | **Insider host operator** | Full host access | Read agent memory; read disk; modify policy | **Profile-specific.** Not defended in `standard`: the operator is trusted and can read guest memory. The Preview `confidential-azure` profile uses the outer SEV-SNP CVM to exclude the cloud host operator, but guest root inside the CVM remains trusted and the lane is not Supported until the exact signed artifact gate passes (§4, §7 T3, §9). |
 | **Insider control-plane operator** | Control-plane DB access | Tamper with audit; release keys to unattested host | **No** (later scope) — audit export to external WORM and attested key release are not yet shipped; the runtime's local Merkle chain is tamper-*evident* today but local-only (§7 T5, §9). |
@@ -269,10 +273,13 @@ code.
 - (a) Firecracker VM escape via a virtio device CVE. *Mitigation:* minimal device model,
   current Firecracker, jailer — `crates/ne-supervisor/src/firecracker.rs`,
   `crates/ne-supervisor/`. **✅**
-- (b) Guest kernel exploit chained to a Firecracker exploit. *Mitigation:* minimal signed
-  guest kernel + the CVE-response process (§11). **✅** (boundary mechanism) — note the
+- (b) Guest kernel exploit chained to a Firecracker exploit. *Mitigation:* minimal guest
+  kernel, digest-verified against the operator-supplied SHA-256 on import and at
+  create/restore/fork, + the CVE-response process (§11). **✅** (boundary mechanism) — note the
   residual risk of an undisclosed chained 0-day is inherent to any VM boundary and is
-  handled by CVE response, not eliminated.
+  handled by CVE response, not eliminated. The guest kernel is **not signature-verified**
+  today; image signing is a target (§4 Partially trusted), so digest verification binds the
+  image to what the operator supplied, not to a named publisher. **⏳ signing**
 - (c) Credential exfiltration via prompt injection through the LLM proxy. *Mitigation:*
   the privacy router mediates LLM egress so credentials need not be visible to the guest —
   `crates/ne-privacy-router/{lib,proxy,policy_loader}.rs`. **◐** — partial: HTTP/1.1
@@ -281,13 +288,18 @@ code.
 **T2 — Cross-tenant data leak via snapshot / fork. ◐ Partial.**
 Paused-VM snapshot/restore and fork-from-snapshot with identity reset are shipped.
 Shipped mitigations:
-- (a) A tenant restores a foreign workspace's snapshot artifact (cross-tenant swap). *Mitigation:*
+- (a) A tenant restores a snapshot artifact that was forged, altered, or signed outside this host
+  (foreign-key swap). *Mitigation:*
   `verify_artifact_pinned` (`crates/ne-supervisor/src/snapshot.rs`) pins the Ed25519 signature to the
   **host signing key** and verifies all content hashes before booting; the manifest encodes
   `created_from_workspace_id` and `snapshot_id`. An artifact signed by any other key (incl. a tenant's own,
   fully self-consistent forgery) is rejected — authenticity, not merely integrity. Restore/fork
   IDs (`new_workspace_id`, `snapshot_id`) are also validated against `[A-Za-z0-9-]{1,64}` before any path
   is built, so neither can traverse the state/chroot tree. **✅**
+  **Not covered by (a):** restoring a *genuine* host-signed snapshot that belongs to another tenant
+  on the same host. The signature proves the host produced the artifact, not that the caller is
+  entitled to it; `created_from_workspace_id` is recorded but not checked against the caller. See
+  "Not yet shipped" below. **⏳**
 - (b) A tenant manipulates snapshot data in transit on the host filesystem. *Mitigation:*
   same — any bit-flip or substitution breaks SHA-256 hash verification. **✅**
 - (c) Two concurrent forks of the same snapshot share guest identity (hostname/MAC/CID).
@@ -307,7 +319,10 @@ Not yet shipped:
   image; shared CoW is deferred (§9).
 - Production-topology sealed-snapshot key release, fleet enrollment, certificate lifecycle, audit export, and HA. The external path is verified only in its tested local topology; the runtime's local gate remains UX/latency-only.
 - Tenant-scoped access policy on the snapshot/fork API — no multi-tenant control-plane in
-  this runtime; the supervisor host key is the only signing authority.
+  this runtime; the supervisor host key is the only signing authority. A genuine same-host
+  snapshot of another tenant's workspace is accepted by `verify_artifact_pinned`. Until this
+  ships, caller-to-snapshot ownership must be enforced by the trusted operator or by a higher-layer
+  control plane that maps callers to workspaces before it issues restore or fork requests.
 
 **T3 — Insider operator reads workspace state. Profile-specific.**
 In `standard`, the operator is trusted and this attack is not defended (§4,
@@ -327,15 +342,25 @@ verify fleet-wide replay protection, certificate lifecycle, HA, or a production
 deployment.
 
 **T5 — Audit chain tampering. ◐ Partial.**
-Leaves (a) and (b) are ✅; the chain is **tamper-evident locally only** — there is no
-off-host export today, so leaf (c) is ⏳.
+Leaves (a) and (b) are ✅ against a party who does not hold the signing key; leaf (c) is ◐.
+**Signer boundary.** The signing key lives on the trusted host. Against a host operator who
+holds it, the chain is tamper-evident only *relative to a checkpoint that someone else retains*:
+the operator can rewrite and re-sign entries that were never exported, and can append new
+signed entries at will. Three properties must be kept separate: *internal consistency* (the
+chain and inlined-key signatures verify), *signer authenticity* (the inlined key matches a key
+the verifier pinned out-of-band), and *history binding* (the chain matches a previously
+retained manifest). Only the third detects rewriting by the key holder.
 - (a) Operator edits or truncates events. *Mitigation:* a SHA-256 Merkle chain
   (`chain_index`, `prev_hash_hex`, genesis handling) makes any edit or truncation
   detectable to a party already holding an earlier chain root —
-  `crates/ne-supervisor/src/audit.rs`, `crates/ne-protocol/src/audit.rs`. **✅**
+  `crates/ne-supervisor/src/audit.rs`, `crates/ne-protocol/src/audit.rs`. **✅** against a
+  party without the key; against the key holder only relative to a retained root.
 - (b) Operator rewrites event content. *Mitigation:* a per-event Ed25519 signature with the
-  signer public key inlined; any rewrite breaks the signature and the chain —
-  `crates/ne-supervisor/src/audit.rs`. **✅**
+  signer public key inlined; a rewrite by anyone without the signing key breaks the signature
+  and the chain — `crates/ne-supervisor/src/audit.rs`. **✅** for that adversary. A host operator
+  who holds the key can re-sign rewritten content; that case is detected only by (c) against a
+  retained manifest, and only for history that was exported before the rewrite. A verifier must
+  pin the expected signer key out-of-band; the inlined key alone is a consistency check.
 - (c) Operator deletes the whole local log / no off-host retention. *Mitigation:* `nee
   audit export` / `nee audit verify` now produce an independently-verifiable,
   externally-pinnable artifact from the local chain — `crates/ne-protocol/src/audit.rs`
@@ -346,14 +371,19 @@ off-host export today, so leaf (c) is ⏳.
   — the export tool exists and is
   independently runnable; however, **immutable off-host storage (WORM) remains
   operator-provided**: the tool ships the artifact, not the sink. A root operator who
-  deletes the log *before* any off-host export still goes undetected. Automated periodic
-  export to a WORM sink is the operator/control-plane responsibility (§9).
+  deletes the log *before* any off-host export still goes undetected, and entries appended
+  or rewritten *after* the last export are outside the retained manifest and are likewise
+  undetected until the next export. Detection therefore covers only history that was
+  exported before the tampering, which makes the export interval the operator's exposure
+  window. Automated periodic export to a WORM sink is the operator/control-plane responsibility (§9).
 
 **T-ING — Inbound ingress attack surface. ✅ Shipped.**
 
 The ingress edge adds a new inbound attack surface. Each threat below is tagged against the shipped mitigation.
 
-**T-ING-1 — SSRF / cross-workspace routing.** An attacker crafts a Host header to reach another tenant's workspace or an arbitrary host IP. *Mitigation:* the proxy only ever dials the `IngressRegistry`-resolved `guest_ip`; before connecting, the resolved IP is asserted to lie within `169.254.0.0/16` (`ne-ingress` SSRF guard — hard error + deny audit if violated, never dialed). No client-controlled value reaches `connect`. Per-netns isolation means the edge can physically reach only the resolved workspace's guest; routing outside the link-local block is structurally impossible from the netns. **✅**
+**T-ING-1 — SSRF / destination confinement.** An attacker crafts a Host header to make the edge dial an arbitrary host IP or an unregistered destination. *Mitigation:* the proxy only ever dials the `IngressRegistry`-resolved `guest_ip`; before connecting, the resolved IP is asserted to lie within `169.254.0.0/16` (`ne-ingress` SSRF guard — hard error + deny audit if violated, never dialed). No client-controlled value reaches `connect`. Per-netns isolation means the edge can physically reach only the resolved workspace's guest; routing outside the link-local block is structurally impossible from the netns. **✅ (destination confinement)**
+
+**Caller authorization is a separate property and is not shipped. ⏳** The edge does not authenticate the caller and does not decide which tenant may reach which exposed route. Any client that can reach the edge and presents the correct `{port}-{workspace_id}.{ingress_domain}` hostname for an exposed port is routed to that workspace; T-ING-2 and T-ING-3 check the domain and the exposed pair, not the caller. Restricting an exposed route to its owning tenant is the operator's responsibility (upstream authentication in front of the edge, or network placement) or the guest application's. Optional per-port auth-header injection (T-ING-7) is an operator-configured aid for the upstream service, not a caller check performed by the edge. Do not read the destination-confinement check mark as tenant access control.
 
 **T-ING-2 — Host-header spoofing / domain mismatch.** A client sends a crafted `Host` header that partially matches the ingress domain to slip into a different workspace's route. *Mitigation:* `parse_host` requires an exact suffix match on the configured `ingress_domain` (`ne-ingress` hostname parser); a mismatch → `421 Misdirected Request` + signed `IngressRouteDenied{reason: domain_mismatch}`. **✅**
 
@@ -400,7 +430,7 @@ it.
 |---|---|---|
 | **No production authentication — RESOLVED** | **Shipped:** API-key authentication gates both gRPC and REST via `ApiKeyStore` — `crates/ne-api/src/auth.rs` (load + verify), `crates/ne-api/src/lib.rs` (gRPC tonic interceptor), `crates/ne-api/src/rest.rs` (`authed_router` / `api_key_guard`). The daemon refuses to start in production posture without at least one configured key; every endpoint (including health/Ping) is authenticated. The authentication requirement is met. **In-process TLS ✅ shipped** — `crates/ne-api/src/tls.rs`; when `--tls-cert`/`--tls-key` are configured, gRPC (`serve_grpc`) and REST (`serve_rest`) wire traffic is encrypted; `ApiConfig::guard` refuses a non-loopback production bind without TLS (`crates/ne-api/src/lib.rs`). **Remaining ⏳:** mTLS (mutual/client-cert auth) and control-plane-signed JWT are planned. Server-TLS authenticates the server and encrypts the wire; it does not authenticate the client (that is API-key auth). | ✅ Auth shipped. ✅ In-process TLS shipped. ⏳ mTLS / JWT: planned. |
 | **Boot-storm IPC capacity bound** | The single-threaded NDJSON supervisor IPC socket has a measured concurrency ceiling: under a burst of roughly 50 concurrent workspace-create requests, the socket can drop a request under contention (observed as a `serde: EOF` on the affected caller, which must retry). This is an availability/capacity limit under extreme concurrent load, not an isolation or authentication weakness; peer-UID auth (§5) is unaffected. Documented here as a known capacity bound. | Planned: concurrent IPC handling. |
-| **Audit chain is local-only (no off-host/WORM export) — RESOLVED with caveat** | **Shipped:** `nee audit export` writes a copy of the signed chain plus a manifest (with pinnable `root_hex`) to any operator-chosen destination; `nee audit verify` independently confirms every signature, chain link, and — against a previously-retained manifest — detects tail truncation. Shared verifier: `crates/ne-protocol/src/audit.rs` (`verify_chain`, `canonical_bytes`); CLI: `crates/ne/src/audit_cli.rs`. Any party holding an exported manifest can now detect edits, broken links, and tail truncation without trusting the host. **Remaining ⏳:** immutable off-host storage (WORM) is operator-provided — the tool ships the verifiable artifact, not the sink. A root operator who deletes the local log *before* any export, or who controls the export destination, can still destroy evidence. Automated periodic export and a WORM sink are the operator/control-plane's responsibility. | ◐ Verifiable export tool shipped. ⏳ WORM sink + control-plane aggregation: operator-provided / future. |
+| **Audit chain is local-only (no off-host/WORM export) — RESOLVED with caveat** | **Shipped:** `nee audit export` writes a copy of the signed chain plus a manifest (with pinnable `root_hex`) to any operator-chosen destination; `nee audit verify` independently confirms every signature, chain link, and — against a previously-retained manifest — detects tail truncation. Shared verifier: `crates/ne-protocol/src/audit.rs` (`verify_chain`, `canonical_bytes`); CLI: `crates/ne/src/audit_cli.rs`. Any party holding an exported manifest can now detect edits, broken links, and tail truncation of the exported history without trusting the host. **Remaining ⏳:** immutable off-host storage (WORM) is operator-provided — the tool ships the verifiable artifact, not the sink. A root operator who deletes the local log *before* any export, or who controls the export destination, can still destroy evidence. Because the signing key lives on the host, an operator who holds it can rewrite and re-sign entries that were never exported and can append signed entries at will; the inlined public key proves internal consistency, not signer identity, so verifiers must pin the expected key out-of-band. Automated periodic export and a WORM sink are the operator/control-plane's responsibility. | ◐ Verifiable export tool shipped. ⏳ WORM sink + control-plane aggregation: operator-provided / future. |
 | **Privacy router is partial** | PII redaction on LLM egress covers HTTP/1.1 cleartext only, uses tier-1 regex matching only, and inspects the request direction only. HTTPS interception and NER-based detection are not present, and response-direction leakage is not inspected. | Later: HTTPS interception, NER, response-direction coverage. |
 | **Standard profile has no operator-excluding memory encryption** | In `standard`, the host operator is trusted and can read Firecracker guest memory in cleartext. The separate `confidential-azure` profile runs one OpenShell workspace directly inside an SEV-SNP CVM, with shared-kernel isolation inside that CVM. | `standard`: accepted boundary. `confidential-azure`: ◐ Preview until the signed v0.2.0 KVM and Azure artifact gates pass without a rebuild. |
 | **Attestation foundation + Azure SEV-SNP evidence** | **Implemented:** `ne-attestation`; complete typed evidence over gRPC, REST, CLI, and Python/TypeScript SDKs; offline verification; signed audit events. The Azure vTPM + TPM-Quote two-layer primitive is verified on DCasv5 silicon. **Caveats:** the measurement covers the host-CVM/OpenHCL launch, not guest code; OpenShell is shared-kernel; no hardware-rooted key release; no mTLS/strong-global replay; direct `/dev/sev-guest` is not selected by a v0.2.0 product profile. | ✅ Azure evidence primitive verified. ◐ `confidential-azure` product lane Preview. ⏳ Direct `/dev/sev-guest` silicon validation, TDX, and policy engine. |
@@ -413,7 +443,7 @@ it.
 | **Snapshot/restore serialization under concurrent load** | The supervisor's instances-map mutex is held across the Firecracker pause + snapshot API call, so concurrent snapshots of different workspaces serialize during the capture window. This is an availability/throughput limit, not an isolation weakness — consistent with the existing create/terminate posture and the §9 boot-storm IPC note. Per-instance locking is a planned improvement. | Planned: per-instance locking for snapshot concurrency. |
 | **In-place Pause/Resume API deferred** | After a Firecracker in-place `PATCH /vm Resumed`, the host→guest vsock control channel stops servicing new CONNECTs — the resumed guest is unreachable. The public `PauseWorkspace`/`ResumeWorkspace` API is therefore deferred and returns `Unsupported`; it does not represent a new attack surface. The low-level `crate::firecracker::pause`/`resume` calls remain and are used internally by `WorkspaceManager::snapshot` (pause-before-snapshot, resume-after). **Live-state snapshot is shipped via hot-swap restore** (capture + fresh-process restore + registry swap), which delivers the live-snapshot value — source VM survives reachable — without requiring the in-place resume path. In-place `PauseWorkspace`/`ResumeWorkspace` remains deferred. Any remediation must be compatible with upstream Firecracker integration; this document makes no implementation promise. | Future: upstream-compatible investigation of in-place resume. |
 | **Runtime supply-chain enforcement not absorbed** | OSV / OPA / CVSS enforcement of package installs at execution time is not wired into the standard runtime workspace; it lives in the OpenShell fork. This is distinct from the v0.2.0 signed release bundle, checksums, SPDX SBOM, provenance, and installer verification. | Future: absorb runtime package-policy enforcement into `crates/`. |
-| **Ingress residual risks** | (a) **WebSocket / `Connection: Upgrade` proxying deferred:** low-level hyper 1.x upgrade bridging is disproportionate for the initial implementation; clients attempting a WebSocket upgrade receive a connection error. Not a security control gap — the control plane should not rely on WebSocket ingress until a follow-up ships. (b) **Inbound rate-limiting is partial:** a per-process connection-count cap + header/handshake read timeouts now ship, bounding fd/memory exhaustion; per-workspace / per-IP token buckets and true process/cgroup isolation of the edge from the supervisor remain a flagged future follow-up — operators should front the edge with an upstream LB / rate-limiter until then. (c) **Ingress TLS terminate path unit-tested only:** the e2e exercises the plaintext loopback path (dev mode); the TLS terminate path is covered by unit tests (`crates/ne-ingress`). (d) **Ingress applies to cold-booted networked workspaces only:** warm-pool / forked / snapshot-restored members are non-networked; `Create(tier)` with `network_config` is rejected. This is by design (Firecracker bakes the TAP into vmstate) — it is not a missing control. | (a)(b) Follow-up. (c)(d) Operational / accepted. |
+| **Ingress residual risks** | (a) **WebSocket / `Connection: Upgrade` proxying deferred:** low-level hyper 1.x upgrade bridging is disproportionate for the initial implementation; clients attempting a WebSocket upgrade receive a connection error. Not a security control gap — the control plane should not rely on WebSocket ingress until a follow-up ships. (b) **Inbound rate-limiting is partial:** a per-process connection-count cap + header/handshake read timeouts now ship, bounding fd/memory exhaustion; per-workspace / per-IP token buckets and true process/cgroup isolation of the edge from the supervisor remain a flagged future follow-up — operators should front the edge with an upstream LB / rate-limiter until then. (c) **Ingress TLS terminate path unit-tested only:** the e2e exercises the plaintext loopback path (dev mode); the TLS terminate path is covered by unit tests (`crates/ne-ingress`). (d) **Ingress applies to cold-booted networked workspaces only:** warm-pool / forked / snapshot-restored members are non-networked; `Create(tier)` with `network_config` is rejected. This is by design (Firecracker bakes the TAP into vmstate) — it is not a missing control. (e) **No caller authorization at the edge:** an exposed route is reachable by any client that can reach the edge and presents its hostname; tenant restriction is operator- or application-provided (§7 T-ING-1). | (a)(b) Follow-up. (c)(d) Operational / accepted. (e) Operator- or application-provided; edge-level caller authorization is a future item. |
 
 ---
 
