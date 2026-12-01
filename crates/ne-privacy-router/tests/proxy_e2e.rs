@@ -15,6 +15,8 @@
 //!    a 200.
 //! 3. Body containing an SSN under a block policy — proxy short-circuits
 //!    with 403 and the upstream is never called.
+//! 4. Body larger than the proxy cap — proxy short-circuits with 413
+//!    and the upstream is never called, whatever the policy mode.
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
@@ -81,9 +83,14 @@ async fn spawn_echo_upstream() -> (SocketAddr, Arc<Mutex<Vec<Vec<u8>>>>) {
 
 /// Spawn the proxy with the given engine on an ephemeral port.
 async fn spawn_proxy(engine: PiiEngine) -> SocketAddr {
+    spawn_proxy_with_cap(engine, DEFAULT_MAX_BODY_BYTES).await
+}
+
+/// Spawn the proxy with the given engine and body cap on an ephemeral port.
+async fn spawn_proxy_with_cap(engine: PiiEngine, max_body_bytes: usize) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let state = Arc::new(ProxyState::new(Arc::new(engine), DEFAULT_MAX_BODY_BYTES));
+    let state = Arc::new(ProxyState::new(Arc::new(engine), max_body_bytes));
     tokio::spawn(async move {
         let _ = serve(listener, state).await;
     });
@@ -190,6 +197,50 @@ async fn body_with_ssn_under_block_policy_short_circuits_with_403() {
         body.contains("pii_blocked"),
         "block response missing pii_blocked code: {body}"
     );
+}
+
+#[tokio::test]
+async fn oversize_body_short_circuits_with_413_in_audit_mode() {
+    // Audit mode forwards every scanned body. A body over the cap is
+    // not scanned, so the proxy must refuse it and not forward it.
+    let (upstream_addr, received) = spawn_echo_upstream().await;
+    let proxy_addr = spawn_proxy_with_cap(engine_with("audit", &[]), 16).await;
+
+    let (status, resp_body) = post_through_proxy(
+        proxy_addr,
+        upstream_addr,
+        b"my ssn is 123-45-6789, and this body is over the cap",
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert!(
+        received.lock().unwrap().is_empty(),
+        "upstream should NOT have been called for an oversize body"
+    );
+    let body = std::str::from_utf8(&resp_body).unwrap();
+    assert!(
+        body.contains("body_too_large"),
+        "413 response missing body_too_large code: {body}"
+    );
+}
+
+#[tokio::test]
+async fn body_at_cap_still_forwards() {
+    let (upstream_addr, received) = spawn_echo_upstream().await;
+    let proxy_addr = spawn_proxy_with_cap(engine_with("audit", &[]), 16).await;
+
+    let (status, _resp_body) =
+        post_through_proxy(proxy_addr, upstream_addr, b"0123456789abcdef").await;
+
+    assert_eq!(status, StatusCode::OK);
+    let received = received.lock().unwrap();
+    assert_eq!(
+        received.len(),
+        1,
+        "upstream should have received one request"
+    );
+    assert_eq!(received[0], b"0123456789abcdef");
 }
 
 #[tokio::test]

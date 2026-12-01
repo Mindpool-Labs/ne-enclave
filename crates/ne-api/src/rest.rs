@@ -275,7 +275,8 @@ struct NetworkBody {
 /// One guest TCP port exposed in a REST `NetworkBody`.
 #[derive(Deserialize)]
 struct ExposedPortBody {
-    /// Guest TCP port (1..=65535). Invalid ports are silently dropped.
+    /// Guest TCP port (1..=65535). A port outside that range fails the
+    /// whole request with 400.
     port: u32,
     /// HTTP headers the ingress proxy injects for this port.
     #[serde(default)]
@@ -309,11 +310,54 @@ struct WorkspaceNetworkResponse {
     prefix: u8,
 }
 
+/// Convert the REST `exposed_ports` list into supervisor types.
+///
+/// Every entry must name a valid TCP port (1..=65535). One invalid
+/// entry rejects the whole list: dropping it would create a workspace
+/// that silently lacks an ingress route the caller asked for.
+fn exposed_ports_from_body(ports: Vec<ExposedPortBody>) -> Result<Vec<sup::ExposedPort>, ApiError> {
+    ports
+        .into_iter()
+        .enumerate()
+        .map(|(index, p)| {
+            let port = u16::try_from(p.port)
+                .ok()
+                .filter(|&port| port != 0)
+                .ok_or_else(|| {
+                    ApiError(CoreError::Validation(format!(
+                        "network.exposed_ports[{index}].port must be in 1..=65535, got {}",
+                        p.port
+                    )))
+                })?;
+            Ok(sup::ExposedPort {
+                port,
+                inject_headers: p
+                    .inject_headers
+                    .into_iter()
+                    .map(|h| sup::HeaderInjection {
+                        name: h.name,
+                        value: h.value,
+                    })
+                    .collect(),
+            })
+        })
+        .collect()
+}
+
 async fn create_workspace(
     State(core): State<Arc<RuntimeCore>>,
     Json(body): Json<CreateWorkspaceBody>,
 ) -> Result<(StatusCode, Json<CreateWorkspaceResponse>), ApiError> {
     use crate::core::CreateWorkspaceInput;
+    // Validate before any supervisor call, so a bad port never creates
+    // a workspace with fewer exposed ports than the caller asked for.
+    let (network, exposed_ports) = match body.network {
+        Some(mut n) => {
+            let ports = exposed_ports_from_body(std::mem::take(&mut n.exposed_ports))?;
+            (Some(n), ports)
+        }
+        None => (None, Vec::new()),
+    };
     let c = core
         .create_workspace(CreateWorkspaceInput {
             workspace_id: body.workspace_id,
@@ -325,31 +369,12 @@ async fn create_workspace(
             guest_vsock_cid: body.guest_vsock_cid,
             kernel_boot_args: body.kernel_boot_args,
             tier: body.tier,
-            network: body.network.map(|n| NetworkInput {
+            network: network.map(|n| NetworkInput {
                 enable_egress: n.enable_egress,
                 allow_cidrs: n.allow_cidrs,
                 allow_hostnames: n.allow_hostnames,
                 privacy_router: n.privacy_router.is_some(),
-                exposed_ports: n
-                    .exposed_ports
-                    .into_iter()
-                    .filter_map(|p| {
-                        u16::try_from(p.port)
-                            .ok()
-                            .filter(|&port| port != 0)
-                            .map(|port| sup::ExposedPort {
-                                port,
-                                inject_headers: p
-                                    .inject_headers
-                                    .into_iter()
-                                    .map(|h| sup::HeaderInjection {
-                                        name: h.name,
-                                        value: h.value,
-                                    })
-                                    .collect(),
-                            })
-                    })
-                    .collect(),
+                exposed_ports,
             }),
         })
         .await?;
@@ -859,6 +884,132 @@ mod auth_tests {
         // Valid token passes the auth layer; the request then fails at the
         // (absent) supervisor — NOT a 401. This proves the positive path.
         assert_ne!(resp.status(), StatusCode::UNAUTHORIZED);
+    }
+}
+
+#[cfg(test)]
+mod exposed_ports_tests {
+    use super::*;
+    use crate::core::RuntimeCore;
+    use crate::supervisor_client::SupervisorClient;
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use std::sync::Arc;
+    use tower::ServiceExt;
+
+    fn port_body(port: u32) -> ExposedPortBody {
+        ExposedPortBody {
+            port,
+            inject_headers: vec![HeaderInjectionBody {
+                name: "X-Workspace-Id".into(),
+                value: "ws-a".into(),
+            }],
+        }
+    }
+
+    #[test]
+    fn valid_ports_convert_with_headers_in_order() {
+        let Ok(out) =
+            exposed_ports_from_body(vec![port_body(1), port_body(8080), port_body(65535)])
+        else {
+            panic!("valid ports must convert");
+        };
+        assert_eq!(
+            out.iter().map(|p| p.port).collect::<Vec<_>>(),
+            vec![1, 8080, 65535]
+        );
+        assert_eq!(out[1].inject_headers.len(), 1);
+        assert_eq!(out[1].inject_headers[0].name, "X-Workspace-Id");
+        assert_eq!(out[1].inject_headers[0].value, "ws-a");
+    }
+
+    #[test]
+    fn empty_list_converts_to_empty() {
+        assert!(matches!(exposed_ports_from_body(vec![]), Ok(v) if v.is_empty()));
+    }
+
+    #[test]
+    fn invalid_ports_are_rejected_with_validation_error() {
+        for bad in [0_u32, 65536, u32::MAX] {
+            let Err(ApiError(err)) = exposed_ports_from_body(vec![port_body(8080), port_body(bad)])
+            else {
+                panic!("port {bad} must be rejected");
+            };
+            assert!(matches!(err, CoreError::Validation(_)));
+            assert_eq!(core_error_to_status(&err), StatusCode::BAD_REQUEST);
+            let message = err.message();
+            assert!(message.contains("exposed_ports[1]"), "message={message}");
+            assert!(message.contains(&bad.to_string()), "message={message}");
+        }
+    }
+
+    fn app() -> Router {
+        // No supervisor listens on this socket. A request that passes
+        // validation fails later at the supervisor call, with a status
+        // that is not 400.
+        let core = Arc::new(RuntimeCore::new(SupervisorClient::new(
+            "/nonexistent.sock".into(),
+        )));
+        router(core)
+    }
+
+    async fn create_with_ports(ports: serde_json::Value) -> (StatusCode, serde_json::Value) {
+        let body = serde_json::json!({
+            "workspace_id": "ws-a",
+            "kernel_sha256": "0".repeat(64),
+            "rootfs_sha256": "0".repeat(64),
+            "rootfs_read_only": true,
+            "vcpu_count": 1,
+            "mem_size_mib": 128,
+            "guest_vsock_cid": 3,
+            "network": { "enable_egress": false, "exposed_ports": ports },
+        })
+        .to_string();
+        let resp = app()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/workspaces")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let json = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+        (status, json)
+    }
+
+    #[tokio::test]
+    async fn create_workspace_rejects_port_zero_with_400() {
+        let (status, json) = create_with_ports(serde_json::json!([{ "port": 0 }])).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(json["error"]["code"], "VALIDATION");
+        assert!(
+            json["error"]["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("exposed_ports[0]")),
+            "json={json}"
+        );
+    }
+
+    #[tokio::test]
+    async fn create_workspace_rejects_port_above_65535_with_400() {
+        let (status, _) =
+            create_with_ports(serde_json::json!([{ "port": 8080 }, { "port": 65536 }])).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn create_workspace_accepts_valid_ports_past_validation() {
+        let (status, _) =
+            create_with_ports(serde_json::json!([{ "port": 1 }, { "port": 65535 }])).await;
+        assert_ne!(status, StatusCode::BAD_REQUEST);
+        assert_ne!(status, StatusCode::UNPROCESSABLE_ENTITY);
     }
 }
 
