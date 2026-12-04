@@ -6,7 +6,9 @@
 //!
 //! The supervisor's IPC surface is a unix domain socket
 //! with peer-credential authentication. Wire format: newline-delimited
-//! JSON of [`SupervisorRequest`] / [`SupervisorResponse`].
+//! JSON of [`SupervisorRequest`] / [`SupervisorResponse`]. A streaming
+//! request ([`SupervisorRequest::is_streaming`]) instead owns the rest of its
+//! connection and replies with stream lines until it ends.
 //!
 //! # Peer authentication
 //!
@@ -34,7 +36,7 @@ use crate::util::read_capped_line;
 /// Control-plane requests are small JSON; this bounds a misbehaving or
 /// malicious (authenticated/dev-mode) peer from growing the read buffer without
 /// limit (memory-exhaustion denial of service, audit `S2-F4`).
-const MAX_IPC_FRAME_BYTES: u64 = 1024 * 1024;
+const MAX_IPC_FRAME_BYTES: u64 = ne_protocol::supervisor::MAX_IPC_REQUEST_BYTES as u64;
 
 /// Authentication policy for incoming connections.
 #[derive(Debug, Clone, Copy)]
@@ -165,6 +167,14 @@ async fn handle_connection(
             break;
         }
         let resp = match serde_json::from_str::<SupervisorRequest>(line.trim_end()) {
+            // A streaming request owns the rest of the connection: it
+            // replies with NDJSON stream lines until it ends, then the
+            // connection closes.
+            Ok(req) if req.is_streaming() => {
+                Box::pin(dispatcher.dispatch_stream(req, &mut reader, &mut wr)).await?;
+                let _ = wr.shutdown().await;
+                break;
+            }
             Ok(req) => Box::pin(dispatcher.dispatch(req)).await,
             Err(e) => SupervisorResponse::Error {
                 kind: SupervisorErrorKind::InvalidRequest,

@@ -34,6 +34,10 @@ pub const PROTOCOL_VERSION: u32 = 1;
 /// depth). Bumps require coordinated SDK release.
 pub const MAX_INLINE_FILE_BYTES: usize = 10 * 1024 * 1024;
 
+/// Maximum encoded size of one IPC request line, including the trailing
+/// newline (1 MiB). The supervisor rejects a longer line.
+pub const MAX_IPC_REQUEST_BYTES: usize = 1024 * 1024;
+
 /// Operations the supervisor accepts.
 ///
 /// `#[non_exhaustive]` ensures consumers handle future variants safely.
@@ -90,6 +94,17 @@ pub enum SupervisorRequest {
     /// Generate attestation evidence for a workspace, binding the
     /// caller-supplied nonce. Challenge–response: a fresh nonce per call.
     GetAttestationEvidence(GetAttestationEvidenceRequest),
+    /// Run one command inside a workspace and stream its output. The
+    /// supervisor replies with NDJSON [`SupervisorStreamEvent`] lines on the
+    /// same connection until a terminal event, then closes it. Needs a
+    /// guest vsock device (see [`Self::requires_guest_vsock`]).
+    RunCommandStream(RunCommandRequest),
+    /// Open a bounded, bidirectional byte channel to a guest vsock port. The
+    /// supervisor replies with [`VsockChannelFrame::Opened`] or
+    /// [`VsockChannelFrame::Error`], then relays [`VsockChannelFrame`] lines
+    /// in both directions until either side closes. Needs a guest vsock
+    /// device.
+    OpenVsockChannel(OpenVsockChannelRequest),
 }
 
 impl SupervisorRequest {
@@ -102,7 +117,9 @@ impl SupervisorRequest {
         match self {
             Self::CreateWorkspace(_) => Some(Op::Create),
             Self::Terminate(_) => Some(Op::Destroy),
-            Self::RunCommand(_) => Some(Op::Execute),
+            Self::RunCommand(_) | Self::RunCommandStream(_) | Self::OpenVsockChannel(_) => {
+                Some(Op::Execute)
+            }
             Self::WriteFile(_) => Some(Op::WriteFile),
             Self::ReadFile(_) => Some(Op::ReadFile),
             Self::PauseWorkspace(_) => Some(Op::Pause),
@@ -118,6 +135,212 @@ impl SupervisorRequest {
             | Self::ListEvents(_)
             | Self::CapacitySnapshot(_) => None,
         }
+    }
+
+    /// True for requests that hold the IPC connection open and reply with
+    /// more than one NDJSON line.
+    #[must_use]
+    pub fn is_streaming(&self) -> bool {
+        matches!(self, Self::RunCommandStream(_) | Self::OpenVsockChannel(_))
+    }
+
+    /// True for requests that need a host-to-guest vsock device.
+    #[must_use]
+    pub fn requires_guest_vsock(&self) -> bool {
+        matches!(self, Self::RunCommandStream(_) | Self::OpenVsockChannel(_))
+    }
+
+    /// Return why `profile` cannot serve this request, or `None` when it can.
+    ///
+    /// Checks the workspace operation and the guest vsock requirement. A
+    /// caller maps `Some(_)` to [`SupervisorErrorKind::UnsupportedForProfile`].
+    #[must_use]
+    pub fn profile_rejection(&self, profile: crate::profile::ExecutionProfile) -> Option<String> {
+        if let Some(operation) = self.workspace_operation()
+            && !profile.supports(operation)
+        {
+            return Some(format!(
+                "operation {operation:?} is not supported by execution profile {profile}"
+            ));
+        }
+        if self.requires_guest_vsock() && !profile.has_guest_vsock() {
+            return Some(format!(
+                "execution profile {profile} has no guest vsock device; \
+                 streaming execution and vsock channels are unavailable"
+            ));
+        }
+        None
+    }
+}
+
+/// Request to open a raw vsock byte channel to a guest port
+/// ([`SupervisorRequest::OpenVsockChannel`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenVsockChannelRequest {
+    /// Target workspace id.
+    pub workspace_id: String,
+    /// Guest vsock port to connect to. Must be non-zero and must not be the
+    /// guest agent port, which only accepts the typed, audited guest
+    /// protocol.
+    pub guest_port: u32,
+}
+
+/// One NDJSON line of a [`SupervisorRequest::RunCommandStream`] reply.
+///
+/// `seq` starts at 1 and increases by one for every event except
+/// [`Self::Error`]. Chunk data is standard base64 of at most
+/// [`crate::guest::MAX_STREAM_CHUNK_BYTES`] raw bytes. Each encoded line is
+/// at most [`crate::guest::MAX_STREAM_LINE_BYTES`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum SupervisorStreamEvent {
+    /// A chunk of command stdout.
+    Stdout {
+        /// Per-stream event sequence.
+        seq: u64,
+        /// Base64 chunk bytes.
+        data_b64: String,
+    },
+    /// A chunk of command stderr.
+    Stderr {
+        /// Per-stream event sequence.
+        seq: u64,
+        /// Base64 chunk bytes.
+        data_b64: String,
+    },
+    /// The command exited. Always the last event of a successful stream.
+    Completed {
+        /// Per-stream event sequence.
+        seq: u64,
+        /// Echoes the request's workspace id.
+        workspace_id: String,
+        /// Process exit code (`-1` if terminated by a signal).
+        exit_code: i32,
+        /// Wall-clock duration the command ran for, milliseconds.
+        elapsed_ms: u64,
+        /// True if the guest dropped output past its per-stream cap.
+        truncated: bool,
+    },
+    /// The stream failed. Always the last event of a failed stream.
+    Error {
+        /// Stable, machine-readable error classifier.
+        kind: SupervisorErrorKind,
+        /// Human-readable message; never load-bearing for control flow.
+        message: String,
+    },
+}
+
+impl SupervisorStreamEvent {
+    /// The event sequence, or `None` for [`Self::Error`].
+    #[must_use]
+    pub fn seq(&self) -> Option<u64> {
+        match self {
+            Self::Stdout { seq, .. } | Self::Stderr { seq, .. } | Self::Completed { seq, .. } => {
+                Some(*seq)
+            }
+            Self::Error { .. } => None,
+        }
+    }
+
+    /// True for the events that end a stream.
+    #[must_use]
+    pub fn is_terminal(&self) -> bool {
+        matches!(self, Self::Completed { .. } | Self::Error { .. })
+    }
+
+    /// Decode the raw bytes of a stdout or stderr chunk, enforcing
+    /// [`crate::guest::MAX_STREAM_CHUNK_BYTES`]. Returns `Ok(None)` for
+    /// events that carry no chunk.
+    ///
+    /// # Errors
+    /// [`crate::guest::ChunkError`] for an oversized or malformed chunk.
+    pub fn decode_chunk(&self) -> Result<Option<Vec<u8>>, crate::guest::ChunkError> {
+        match self {
+            Self::Stdout { data_b64, .. } | Self::Stderr { data_b64, .. } => {
+                crate::guest::decode_bounded_chunk(data_b64, crate::guest::MAX_STREAM_CHUNK_BYTES)
+                    .map(Some)
+            }
+            Self::Completed { .. } | Self::Error { .. } => Ok(None),
+        }
+    }
+}
+
+/// One NDJSON line on an open [`SupervisorRequest::OpenVsockChannel`]
+/// connection.
+///
+/// The supervisor sends `Opened` once, then `Data`, and ends with `Closed`
+/// or `Error`. The client sends `Data` and may end with `Closed`. Every
+/// `Data` frame carries at most [`crate::guest::MAX_VSOCK_FRAME_BYTES`] raw
+/// bytes; each encoded line is at most [`crate::guest::MAX_STREAM_LINE_BYTES`].
+/// An oversized or malformed frame closes the channel.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "frame", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum VsockChannelFrame {
+    /// The guest accepted the connection.
+    Opened {
+        /// Echoes the request's workspace id.
+        workspace_id: String,
+        /// Echoes the request's guest port.
+        guest_port: u32,
+        /// Host-side port Firecracker reported in its `OK <port>` reply.
+        host_port: u32,
+    },
+    /// Raw channel bytes.
+    Data {
+        /// Base64 frame bytes.
+        data_b64: String,
+    },
+    /// Orderly close by either side.
+    Closed {
+        /// Human-readable close reason.
+        reason: String,
+    },
+    /// Fail-closed teardown by the supervisor.
+    Error {
+        /// Stable, machine-readable error classifier.
+        kind: SupervisorErrorKind,
+        /// Human-readable message; never load-bearing for control flow.
+        message: String,
+    },
+}
+
+impl VsockChannelFrame {
+    /// Build a data frame, rejecting more than
+    /// [`crate::guest::MAX_VSOCK_FRAME_BYTES`] bytes.
+    ///
+    /// # Errors
+    /// [`crate::guest::ChunkError::TooLarge`] for an oversized frame.
+    pub fn data(data: &[u8]) -> Result<Self, crate::guest::ChunkError> {
+        Ok(Self::Data {
+            data_b64: crate::guest::encode_bounded_chunk(
+                data,
+                crate::guest::MAX_VSOCK_FRAME_BYTES,
+            )?,
+        })
+    }
+
+    /// Decode the raw bytes of a data frame, enforcing
+    /// [`crate::guest::MAX_VSOCK_FRAME_BYTES`]. Returns `Ok(None)` for other
+    /// frames.
+    ///
+    /// # Errors
+    /// [`crate::guest::ChunkError`] for an oversized or malformed frame.
+    pub fn decode_data(&self) -> Result<Option<Vec<u8>>, crate::guest::ChunkError> {
+        match self {
+            Self::Data { data_b64 } => {
+                crate::guest::decode_bounded_chunk(data_b64, crate::guest::MAX_VSOCK_FRAME_BYTES)
+                    .map(Some)
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// True for the frames that end a channel.
+    #[must_use]
+    pub fn is_terminal(&self) -> bool {
+        matches!(self, Self::Closed { .. } | Self::Error { .. })
     }
 }
 
@@ -1352,6 +1575,218 @@ mod tests {
         assert!(s.contains(r#""status":"pool_status""#), "tag = {s}");
         let back: SupervisorResponse = serde_json::from_str(&s).expect("de");
         assert_eq!(back, SupervisorResponse::PoolStatus(info));
+    }
+
+    #[test]
+    fn run_command_stream_request_roundtrips_and_maps_to_execute() {
+        let req = SupervisorRequest::RunCommandStream(RunCommandRequest {
+            workspace_id: "wks-s-1".into(),
+            guest_port: 52,
+            command: "/bin/echo".into(),
+            args: vec!["hi".into()],
+            timeout_ms: 1_000,
+        });
+        let json = serde_json::to_string(&req).expect("serialize");
+        assert!(json.contains(r#""op":"run_command_stream""#), "got {json}");
+        assert_eq!(
+            serde_json::from_str::<SupervisorRequest>(&json).expect("deserialize"),
+            req
+        );
+        assert_eq!(
+            req.workspace_operation(),
+            Some(crate::profile::WorkspaceOperation::Execute)
+        );
+        assert!(req.is_streaming());
+        assert!(req.requires_guest_vsock());
+    }
+
+    #[test]
+    fn open_vsock_channel_request_roundtrips_and_maps_to_execute() {
+        let req = SupervisorRequest::OpenVsockChannel(OpenVsockChannelRequest {
+            workspace_id: "wks-v-1".into(),
+            guest_port: 1024,
+        });
+        let json = serde_json::to_string(&req).expect("serialize");
+        assert_eq!(
+            json,
+            r#"{"op":"open_vsock_channel","workspace_id":"wks-v-1","guest_port":1024}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<SupervisorRequest>(&json).expect("deserialize"),
+            req
+        );
+        assert_eq!(
+            req.workspace_operation(),
+            Some(crate::profile::WorkspaceOperation::Execute)
+        );
+        assert!(req.is_streaming());
+    }
+
+    #[test]
+    fn unary_requests_are_not_streaming() {
+        assert!(!SupervisorRequest::Ping.is_streaming());
+        let unary = SupervisorRequest::RunCommand(RunCommandRequest {
+            workspace_id: "w".into(),
+            guest_port: 52,
+            command: "/bin/true".into(),
+            args: vec![],
+            timeout_ms: 0,
+        });
+        assert!(!unary.is_streaming());
+        assert!(!unary.requires_guest_vsock());
+    }
+
+    #[test]
+    fn confidential_azure_rejects_vsock_requests_and_standard_accepts_them() {
+        use crate::profile::ExecutionProfile;
+
+        let channel = SupervisorRequest::OpenVsockChannel(OpenVsockChannelRequest {
+            workspace_id: "w".into(),
+            guest_port: 1024,
+        });
+        let stream = SupervisorRequest::RunCommandStream(RunCommandRequest {
+            workspace_id: "w".into(),
+            guest_port: 52,
+            command: "/bin/true".into(),
+            args: vec![],
+            timeout_ms: 0,
+        });
+        for req in [&channel, &stream] {
+            let reason = req
+                .profile_rejection(ExecutionProfile::ConfidentialAzure)
+                .expect("confidential-azure must reject");
+            assert!(reason.contains("confidential-azure"), "got {reason}");
+            assert_eq!(req.profile_rejection(ExecutionProfile::Standard), None);
+        }
+
+        let unary = SupervisorRequest::RunCommand(RunCommandRequest {
+            workspace_id: "w".into(),
+            guest_port: 52,
+            command: "/bin/true".into(),
+            args: vec![],
+            timeout_ms: 0,
+        });
+        assert_eq!(
+            unary.profile_rejection(ExecutionProfile::ConfidentialAzure),
+            None,
+            "unary exec stays available on confidential-azure"
+        );
+        let snapshot = SupervisorRequest::SnapshotWorkspace(SnapshotRequest {
+            workspace_id: "w".into(),
+            live: false,
+        });
+        assert!(
+            snapshot
+                .profile_rejection(ExecutionProfile::ConfidentialAzure)
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn stream_events_roundtrip_and_decode_chunks() {
+        let events = [
+            SupervisorStreamEvent::Stdout {
+                seq: 1,
+                data_b64: crate::guest::encode_bounded_chunk(b"out", 16).expect("enc"),
+            },
+            SupervisorStreamEvent::Stderr {
+                seq: 2,
+                data_b64: crate::guest::encode_bounded_chunk(b"err", 16).expect("enc"),
+            },
+            SupervisorStreamEvent::Completed {
+                seq: 3,
+                workspace_id: "w".into(),
+                exit_code: 0,
+                elapsed_ms: 5,
+                truncated: false,
+            },
+            SupervisorStreamEvent::Error {
+                kind: SupervisorErrorKind::Timeout,
+                message: "late".into(),
+            },
+        ];
+        for event in &events {
+            let json = serde_json::to_string(event).expect("serialize");
+            assert!(json.len() < crate::guest::MAX_STREAM_LINE_BYTES);
+            let back: SupervisorStreamEvent = serde_json::from_str(&json).expect("deserialize");
+            assert_eq!(&back, event);
+        }
+        assert_eq!(
+            events[0].decode_chunk().expect("decode"),
+            Some(b"out".to_vec())
+        );
+        assert_eq!(
+            events[1].decode_chunk().expect("decode"),
+            Some(b"err".to_vec())
+        );
+        assert_eq!(events[2].decode_chunk().expect("decode"), None);
+        assert_eq!(events[2].seq(), Some(3));
+        assert_eq!(events[3].seq(), None);
+        assert!(events[2].is_terminal() && events[3].is_terminal());
+        assert!(!events[0].is_terminal());
+    }
+
+    #[test]
+    fn stream_event_rejects_oversized_chunk() {
+        use base64::Engine;
+        let over = vec![0u8; crate::guest::MAX_STREAM_CHUNK_BYTES + 1];
+        let event = SupervisorStreamEvent::Stdout {
+            seq: 1,
+            data_b64: base64::engine::general_purpose::STANDARD.encode(over),
+        };
+        assert!(matches!(
+            event.decode_chunk(),
+            Err(crate::guest::ChunkError::TooLarge { .. })
+        ));
+    }
+
+    #[test]
+    fn vsock_frames_roundtrip_and_enforce_bounds() {
+        use base64::Engine;
+        let frames = [
+            VsockChannelFrame::Opened {
+                workspace_id: "w".into(),
+                guest_port: 1024,
+                host_port: 1_073_741_824,
+            },
+            VsockChannelFrame::data(b"ping").expect("data"),
+            VsockChannelFrame::Closed {
+                reason: "done".into(),
+            },
+            VsockChannelFrame::Error {
+                kind: SupervisorErrorKind::InvalidRequest,
+                message: "oversized".into(),
+            },
+        ];
+        for frame in &frames {
+            let json = serde_json::to_string(frame).expect("serialize");
+            let back: VsockChannelFrame = serde_json::from_str(&json).expect("deserialize");
+            assert_eq!(&back, frame);
+        }
+        assert_eq!(
+            serde_json::to_string(&frames[1]).expect("ser"),
+            r#"{"frame":"data","data_b64":"cGluZw=="}"#
+        );
+        assert_eq!(
+            frames[1].decode_data().expect("decode"),
+            Some(b"ping".to_vec())
+        );
+        assert!(frames[2].is_terminal() && frames[3].is_terminal());
+        assert!(!frames[0].is_terminal() && !frames[1].is_terminal());
+
+        let max = vec![1u8; crate::guest::MAX_VSOCK_FRAME_BYTES];
+        let frame = VsockChannelFrame::data(&max).expect("max frame fits");
+        assert!(
+            serde_json::to_string(&frame).expect("ser").len() < crate::guest::MAX_STREAM_LINE_BYTES
+        );
+        assert_eq!(frame.decode_data().expect("decode"), Some(max));
+
+        let over = vec![1u8; crate::guest::MAX_VSOCK_FRAME_BYTES + 1];
+        assert!(VsockChannelFrame::data(&over).is_err());
+        let forged = VsockChannelFrame::Data {
+            data_b64: base64::engine::general_purpose::STANDARD.encode(over),
+        };
+        assert!(forged.decode_data().is_err());
     }
 
     #[test]

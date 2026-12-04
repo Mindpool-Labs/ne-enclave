@@ -42,6 +42,10 @@ pub fn router(core: Arc<RuntimeCore>) -> Router {
         .route("/v1/workspaces/:workspace_id", delete(destroy_workspace))
         .route("/v1/workspaces/:workspace_id/exec", post(execute_command))
         .route(
+            "/v1/workspaces/:workspace_id/exec/stream",
+            post(execute_command_stream),
+        )
+        .route(
             "/v1/workspaces/:workspace_id/files",
             put(write_file).get(read_file),
         )
@@ -144,6 +148,7 @@ fn core_error_to_status(e: &CoreError) -> StatusCode {
     use ne_protocol::supervisor::SupervisorErrorKind as K;
     let kind = match e {
         CoreError::Validation(_) => return StatusCode::BAD_REQUEST,
+        CoreError::PayloadTooLarge(_) => return StatusCode::PAYLOAD_TOO_LARGE,
         CoreError::Transport(SupervisorClientError::Io(_)) => {
             return StatusCode::SERVICE_UNAVAILABLE;
         }
@@ -464,6 +469,99 @@ async fn execute_command(
         elapsed_ms: c.elapsed_ms,
         truncated: c.truncated,
     }))
+}
+
+/// `POST /v1/workspaces/{id}/exec/stream`. Same body as `/exec`.
+///
+/// Answers `text/event-stream`. Events: `stdout` and `stderr`
+/// (`{"seq","data_b64"}`, at most 64 KiB raw per chunk), `completed`
+/// (`{"seq","workspace_id","exit_code","elapsed_ms","truncated"}`), and
+/// `error` (`{"code","message"}`). `completed` or `error` is the last event.
+/// A rejection before the first event (unknown workspace, unsupported
+/// profile, guest unreachable) is a plain JSON error with an HTTP status.
+/// A request whose command and arguments encode to more than the supervisor
+/// IPC limit is answered with 413. Closing the connection stops the command.
+async fn execute_command_stream(
+    State(core): State<Arc<RuntimeCore>>,
+    Path(workspace_id): Path<String>,
+    Json(body): Json<ExecBody>,
+) -> Result<Response, ApiError> {
+    use crate::core::ExecuteCommandInput;
+    use axum::response::sse::{KeepAlive, Sse};
+    use tokio_stream::StreamExt;
+
+    let exec = core
+        .execute_command_stream(ExecuteCommandInput {
+            workspace_id,
+            command: body.command,
+            args: body.args,
+            timeout_ms: body.timeout_ms,
+            guest_port: body.guest_port,
+        })
+        .await?;
+    let events = exec
+        .into_events()
+        .map(|item| Ok::<_, std::convert::Infallible>(sse_event(item)));
+    Ok(Sse::new(events)
+        .keep_alive(KeepAlive::default())
+        .into_response())
+}
+
+/// Render one supervisor stream item as an SSE event.
+fn sse_event(
+    item: Result<sup::SupervisorStreamEvent, SupervisorClientError>,
+) -> axum::response::sse::Event {
+    use axum::response::sse::Event;
+    use sup::SupervisorStreamEvent as E;
+
+    let (name, data) = match item {
+        Ok(E::Stdout { seq, data_b64 }) => (
+            "stdout",
+            serde_json::json!({ "seq": seq, "data_b64": data_b64 }),
+        ),
+        Ok(E::Stderr { seq, data_b64 }) => (
+            "stderr",
+            serde_json::json!({ "seq": seq, "data_b64": data_b64 }),
+        ),
+        Ok(E::Completed {
+            seq,
+            workspace_id,
+            exit_code,
+            elapsed_ms,
+            truncated,
+        }) => (
+            "completed",
+            serde_json::json!({
+                "seq": seq,
+                "workspace_id": workspace_id,
+                "exit_code": exit_code,
+                "elapsed_ms": elapsed_ms,
+                "truncated": truncated,
+            }),
+        ),
+        Ok(E::Error { kind, message }) => (
+            "error",
+            serde_json::json!({
+                "code": crate::core::supervisor_kind_code(kind),
+                "message": message,
+            }),
+        ),
+        Ok(other) => (
+            "error",
+            serde_json::json!({
+                "code": "INTERNAL",
+                "message": format!("unexpected supervisor stream event: {other:?}"),
+            }),
+        ),
+        Err(e) => {
+            let e = CoreError::Transport(e);
+            (
+                "error",
+                serde_json::json!({ "code": e.code(), "message": e.message() }),
+            )
+        }
+    };
+    Event::default().event(name).data(data.to_string())
 }
 
 /// `PUT /v1/workspaces/{id}/files` request body. `content` is base64.
