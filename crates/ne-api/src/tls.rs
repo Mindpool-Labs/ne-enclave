@@ -47,7 +47,11 @@ pub fn install_crypto_provider() {
         // default-features=false + ring; axum-server uses tls-rustls-no-provider).
         // An Err here therefore means ring was already installed, not that a
         // different provider won. If that dep invariant ever changes, revisit.
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        // rustls >=0.23.48 deprecates the ring provider (no post-quantum key
+        // exchange); ring stays pinned until the musl build can take aws-lc-rs.
+        #[allow(deprecated)]
+        let provider = rustls::crypto::ring::default_provider();
+        let _ = provider.install_default();
     });
 }
 
