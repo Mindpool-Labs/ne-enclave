@@ -184,6 +184,16 @@ impl ExecutionProfile {
         }
     }
 
+    /// Return whether workspaces under this profile expose a host-to-guest
+    /// vsock device. Streaming execution and raw vsock channels need one.
+    #[must_use]
+    pub fn has_guest_vsock(self) -> bool {
+        match self {
+            Self::Standard => true,
+            Self::ConfidentialAzure => false,
+        }
+    }
+
     /// Return whether an operation is supported by this profile.
     #[must_use]
     pub fn supports(self, operation: WorkspaceOperation) -> bool {
@@ -262,6 +272,12 @@ mod tests {
         assert!(!profile.supports(WorkspaceOperation::Fork));
         assert!(!profile.supports(WorkspaceOperation::WarmPool));
         assert!(!profile.supports(WorkspaceOperation::Ingress));
+    }
+
+    #[test]
+    fn only_the_standard_profile_has_guest_vsock() {
+        assert!(ExecutionProfile::Standard.has_guest_vsock());
+        assert!(!ExecutionProfile::ConfidentialAzure.has_guest_vsock());
     }
 
     #[test]

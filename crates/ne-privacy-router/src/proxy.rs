@@ -7,7 +7,9 @@
 //! Reads an inbound HTTP/1.1 request, buffers the body up to a hard cap,
 //! runs it through the PII engine, then either forwards the (possibly
 //! redacted) body to the upstream destination or returns a 403 to the
-//! client. The upstream destination is taken from the inbound `Host:`
+//! client. A body larger than the cap is never buffered in full and is
+//! never forwarded: the proxy answers 413 and records a blocked
+//! decision. The upstream destination is taken from the inbound `Host:`
 //! header — the iptables DNAT rule rewrites the
 //! kernel-level destination to the proxy without touching the
 //! application-level URI, so `Host:` still names the workspace's
@@ -28,8 +30,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use http::header::{CONTENT_LENGTH, CONTENT_TYPE, HOST};
-use http_body_util::{BodyExt, Full};
-use hyper::body::Incoming;
+use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
+use hyper::body::Body;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
@@ -42,10 +44,53 @@ use tracing::{debug, info, warn};
 
 use crate::{PiiApplyResult, PiiEngine};
 
-/// Default hard cap on body buffering. Bodies larger than this are
-/// passed through unscanned (the engine's `policy.max_body_bytes` is a
-/// softer cap with the same effect but is operator-configurable).
+/// Default hard cap on body buffering. The effective cap for a request
+/// is the smaller of this value and the engine's
+/// `policy.max_body_bytes`. A body larger than the effective cap is
+/// rejected with 413 and is never forwarded, because the engine cannot
+/// scan it.
 pub const DEFAULT_MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
+
+type BoxError = Box<dyn std::error::Error + Send + Sync>;
+
+/// Why the proxy could not buffer an inbound request body.
+#[derive(Debug, Error)]
+pub enum BodyReadError {
+    /// The body is larger than the buffering cap.
+    #[error("request body exceeds the {limit}-byte limit")]
+    TooLarge {
+        /// The cap that the body exceeded, in bytes.
+        limit: usize,
+    },
+    /// The body stream failed before the end of the body.
+    #[error("failed to read request body: {0}")]
+    Read(#[source] BoxError),
+}
+
+/// Buffer `body` in memory, reading at most `limit` bytes.
+///
+/// The declared length is checked first, so a request that announces an
+/// oversize body is rejected before the proxy reads any of it. A body
+/// with no declared length is read through a length-limited wrapper,
+/// which stops at the first frame that crosses `limit`. In both cases
+/// the proxy holds at most `limit` bytes of the body.
+pub async fn read_body_bounded<B>(body: B, limit: usize) -> Result<Bytes, BodyReadError>
+where
+    B: Body,
+    B::Error: Into<BoxError>,
+{
+    let limit_u64 = u64::try_from(limit).unwrap_or(u64::MAX);
+    if body.size_hint().lower() > limit_u64 {
+        return Err(BodyReadError::TooLarge { limit });
+    }
+    match Limited::new(body, limit).collect().await {
+        Ok(collected) => Ok(collected.to_bytes()),
+        Err(e) if e.downcast_ref::<LengthLimitError>().is_some() => {
+            Err(BodyReadError::TooLarge { limit })
+        }
+        Err(e) => Err(BodyReadError::Read(e)),
+    }
+}
 
 /// Outcome of scanning a request body against a [`PiiEngine`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -104,6 +149,8 @@ pub struct ProxyState {
     client: Client<HttpConnector, Full<Bytes>>,
     max_body_bytes: usize,
     audit_stdout: bool,
+    #[cfg(test)]
+    recorded_decisions: std::sync::Mutex<Vec<Decision>>,
 }
 
 impl ProxyState {
@@ -120,6 +167,8 @@ impl ProxyState {
             client,
             max_body_bytes,
             audit_stdout: false,
+            #[cfg(test)]
+            recorded_decisions: std::sync::Mutex::new(Vec::new()),
         }
     }
 
@@ -139,6 +188,28 @@ impl ProxyState {
     #[must_use]
     pub fn engine(&self) -> &PiiEngine {
         &self.engine
+    }
+
+    /// Effective body cap for one request: the smaller of the proxy cap
+    /// and the engine's `policy.max_body_bytes`. The proxy never buffers
+    /// more than this, and the engine never sees a body it would skip.
+    #[must_use]
+    pub fn body_limit(&self) -> usize {
+        self.max_body_bytes.min(self.engine.policy().max_body_bytes)
+    }
+
+    /// Surface one decision for audit. Every request that reaches a
+    /// decision passes through here exactly once.
+    fn record_decision(&self, host: &str, path: &str, method: &str, decision: Decision) {
+        #[cfg(test)]
+        if let Ok(mut recorded) = self.recorded_decisions.lock() {
+            recorded.push(decision);
+        }
+        if self.audit_stdout
+            && let Err(e) = emit_decision(host, path, method, decision)
+        {
+            warn!(error = %e, "failed to write audit decision to stdout");
+        }
     }
 }
 
@@ -189,11 +260,14 @@ fn is_transient_accept_error(e: &std::io::Error) -> bool {
 }
 
 /// Handle a single inbound request: recover destination from `Host:`,
-/// scan the body, forward or block.
-pub async fn handle_request(
-    state: Arc<ProxyState>,
-    req: Request<Incoming>,
-) -> Response<Full<Bytes>> {
+/// buffer the body up to [`ProxyState::body_limit`], scan it, then
+/// forward or block. A body over the limit fails closed with 413 and a
+/// blocked decision; the proxy does not forward what it cannot scan.
+pub async fn handle_request<B>(state: Arc<ProxyState>, req: Request<B>) -> Response<Full<Bytes>>
+where
+    B: Body,
+    B::Error: Into<BoxError>,
+{
     let method = req.method().clone();
     let path = req
         .uri()
@@ -210,28 +284,31 @@ pub async fn handle_request(
         }
     };
 
-    let body_bytes = match req.collect().await {
-        Ok(c) => c.to_bytes(),
-        Err(e) => {
+    let method_str = method.as_str().to_string();
+    let body_bytes = match read_body_bounded(req.into_body(), state.body_limit()).await {
+        Ok(bytes) => bytes,
+        Err(BodyReadError::TooLarge { limit }) => {
+            warn!(host = %host, limit, "request body exceeds the scan limit; rejecting");
+            state.record_decision(
+                &host,
+                &path,
+                &method_str,
+                Decision::Blocked { detection_count: 0 },
+            );
+            return payload_too_large_response(limit);
+        }
+        Err(BodyReadError::Read(e)) => {
             warn!(error = %e, "failed to read inbound body");
             return error_response(StatusCode::BAD_REQUEST, "could not read body");
         }
     };
 
-    let outcome = if body_bytes.is_empty() || body_bytes.len() > state.max_body_bytes {
-        ScanOutcome::Passthrough
-    } else if body_bytes.len() > state.engine.policy().max_body_bytes {
-        debug!(
-            body_len = body_bytes.len(),
-            policy_cap = state.engine.policy().max_body_bytes,
-            "body exceeds policy.max_body_bytes; passing through unscanned",
-        );
+    let outcome = if body_bytes.is_empty() {
         ScanOutcome::Passthrough
     } else {
         scan_body(&state.engine, &body_bytes)
     };
 
-    let method_str = method.as_str().to_string();
     let decision = match &outcome {
         ScanOutcome::Passthrough => Decision::Allowed { detection_count: 0 },
         ScanOutcome::Audited { count } => Decision::Audited {
@@ -244,11 +321,7 @@ pub async fn handle_request(
             detection_count: *detection_count,
         },
     };
-    if state.audit_stdout
-        && let Err(e) = emit_decision(&host, &path, &method_str, decision)
-    {
-        warn!(error = %e, "failed to write audit decision to stdout");
-    }
+    state.record_decision(&host, &path, &method_str, decision);
 
     match outcome {
         ScanOutcome::Passthrough => {
@@ -294,10 +367,12 @@ pub enum Decision {
         /// Number of redactions actually applied to the body.
         redaction_count: usize,
     },
-    /// At least one detection's policy action was block; the request
-    /// was refused upstream and the client got a 403.
+    /// The request was refused and not forwarded. Either at least one
+    /// detection's policy action was block (the client got a 403), or
+    /// the body was larger than the scan limit (the client got a 413).
     Blocked {
-        /// Number of detections found in the body.
+        /// Number of detections found in the body. Zero when the body
+        /// was refused for its size, because it was never scanned.
         detection_count: usize,
     },
 }
@@ -423,6 +498,18 @@ fn blocked_response(detection_count: usize) -> Response<Full<Bytes>> {
     json_response(StatusCode::FORBIDDEN, &body)
 }
 
+fn payload_too_large_response(limit: usize) -> Response<Full<Bytes>> {
+    let body = serde_json::json!({
+        "error": {
+            "type": "pii_policy_violation",
+            "code": "body_too_large",
+            "max_body_bytes": limit,
+        }
+    })
+    .to_string();
+    json_response(StatusCode::PAYLOAD_TOO_LARGE, &body)
+}
+
 fn json_response(status: StatusCode, body: &str) -> Response<Full<Bytes>> {
     // Builder failures here are structurally impossible (status known,
     // headers known, body known), but we still avoid expect/unwrap.
@@ -503,6 +590,188 @@ mod tests {
             ScanOutcome::Blocked { detection_count } => assert!(detection_count >= 1),
             other => panic!("expected Blocked, got {other:?}"),
         }
+    }
+
+    fn state_with(engine: PiiEngine, max_body_bytes: usize) -> Arc<ProxyState> {
+        Arc::new(ProxyState::new(Arc::new(engine), max_body_bytes))
+    }
+
+    fn engine_with_policy_cap(enforcement: &str, max_body_bytes: usize) -> PiiEngine {
+        let policy = PiiPolicy {
+            enforcement: enforcement.to_string(),
+            max_body_bytes,
+            ..PiiPolicy::default()
+        };
+        PiiEngine::new(&policy)
+    }
+
+    fn post(host: &str, body: Vec<u8>) -> Request<Full<Bytes>> {
+        Request::builder()
+            .method("POST")
+            .uri("/v1/x")
+            .header(HOST, host)
+            .body(Full::new(Bytes::from(body)))
+            .expect("request")
+    }
+
+    fn recorded(state: &ProxyState) -> Vec<Decision> {
+        state.recorded_decisions.lock().expect("lock").clone()
+    }
+
+    /// A body that yields fixed-size chunks forever and declares no
+    /// length, like a chunked upload that never ends.
+    struct EndlessBody {
+        polls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl Body for EndlessBody {
+        type Data = Bytes;
+        type Error = Infallible;
+
+        fn poll_frame(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<Result<hyper::body::Frame<Bytes>, Infallible>>> {
+            self.polls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            std::task::Poll::Ready(Some(Ok(hyper::body::Frame::data(Bytes::from_static(
+                &[b'a'; 64],
+            )))))
+        }
+    }
+
+    #[tokio::test]
+    async fn read_body_bounded_accepts_body_at_limit() {
+        let body = Full::new(Bytes::from_static(b"12345678"));
+        let bytes = read_body_bounded(body, 8).await.expect("in bounds");
+        assert_eq!(&bytes[..], b"12345678");
+    }
+
+    #[tokio::test]
+    async fn read_body_bounded_rejects_body_one_byte_over_limit() {
+        let body = Full::new(Bytes::from_static(b"123456789"));
+        match read_body_bounded(body, 8).await {
+            Err(BodyReadError::TooLarge { limit }) => assert_eq!(limit, 8),
+            other => panic!("expected TooLarge, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn read_body_bounded_stops_reading_unsized_body_at_limit() {
+        let polls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let body = EndlessBody {
+            polls: polls.clone(),
+        };
+        match read_body_bounded(body, 256).await {
+            Err(BodyReadError::TooLarge { limit }) => assert_eq!(limit, 256),
+            other => panic!("expected TooLarge, got {other:?}"),
+        }
+        // 256 bytes of 64-byte chunks fit in four polls; the fifth
+        // crosses the limit and ends the read.
+        assert_eq!(polls.load(std::sync::atomic::Ordering::SeqCst), 5);
+    }
+
+    #[tokio::test]
+    async fn oversize_body_returns_413_and_records_blocked() {
+        let state = state_with(engine_with("audit", &[]), 32);
+        let resp = handle_request(state.clone(), post("127.0.0.1:1", vec![b'a'; 33])).await;
+
+        assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let body = resp.collect().await.expect("body").to_bytes();
+        let v: serde_json::Value = serde_json::from_slice(&body).expect("json");
+        assert_eq!(v["error"]["code"], "body_too_large");
+        assert_eq!(v["error"]["max_body_bytes"], 32);
+        assert_eq!(
+            recorded(&state),
+            vec![Decision::Blocked { detection_count: 0 }],
+        );
+    }
+
+    #[tokio::test]
+    async fn oversize_body_with_pii_is_not_forwarded_in_audit_mode() {
+        // Audit mode forwards a scanned body. An oversize body must not
+        // take that path: it is refused before the scan.
+        let state = state_with(engine_with("audit", &[]), 32);
+        let mut body = b"my ssn is 123-45-6789 ".to_vec();
+        body.resize(64, b'a');
+        let resp = handle_request(state.clone(), post("127.0.0.1:1", body)).await;
+
+        assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(
+            recorded(&state),
+            vec![Decision::Blocked { detection_count: 0 }],
+        );
+    }
+
+    #[tokio::test]
+    async fn policy_cap_below_proxy_cap_sets_the_limit() {
+        let state = state_with(engine_with_policy_cap("audit", 16), DEFAULT_MAX_BODY_BYTES);
+        assert_eq!(state.body_limit(), 16);
+        let resp = handle_request(state.clone(), post("127.0.0.1:1", vec![b'a'; 17])).await;
+
+        assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(
+            recorded(&state),
+            vec![Decision::Blocked { detection_count: 0 }],
+        );
+    }
+
+    #[tokio::test]
+    async fn proxy_cap_below_policy_cap_sets_the_limit() {
+        let state = state_with(engine_with_policy_cap("audit", 1024), 16);
+        assert_eq!(state.body_limit(), 16);
+        let resp = handle_request(state.clone(), post("127.0.0.1:1", vec![b'a'; 17])).await;
+
+        assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    #[tokio::test]
+    async fn unsized_oversize_body_returns_413_and_records_blocked() {
+        let state = state_with(engine_with("audit", &[]), 256);
+        let req = Request::builder()
+            .method("POST")
+            .uri("/v1/x")
+            .header(HOST, "127.0.0.1:1")
+            .body(EndlessBody {
+                polls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            })
+            .expect("request");
+        let resp = handle_request(state.clone(), req).await;
+
+        assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(
+            recorded(&state),
+            vec![Decision::Blocked { detection_count: 0 }],
+        );
+    }
+
+    #[tokio::test]
+    async fn in_bounds_body_with_blocked_pii_still_returns_403() {
+        let state = state_with(engine_with("block", &[]), 64);
+        let resp = handle_request(
+            state.clone(),
+            post("127.0.0.1:1", b"my ssn is 123-45-6789".to_vec()),
+        )
+        .await;
+
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        match recorded(&state).as_slice() {
+            [Decision::Blocked { detection_count }] => assert!(*detection_count >= 1),
+            other => panic!("expected one Blocked decision, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn in_bounds_clean_body_at_limit_is_allowed_and_forwarded() {
+        // Port 1 has no listener, so the forward attempt fails with 502.
+        // The status proves the request reached the forward step.
+        let state = state_with(engine_with("block", &[]), 32);
+        let resp = handle_request(state.clone(), post("127.0.0.1:1", vec![b'a'; 32])).await;
+
+        assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(
+            recorded(&state),
+            vec![Decision::Allowed { detection_count: 0 }],
+        );
     }
 
     #[test]

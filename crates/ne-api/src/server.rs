@@ -5,21 +5,42 @@
 //! gRPC service implementation — thin proto⇄core mapping over
 //! [`crate::core::RuntimeCore`].
 
+use std::pin::Pin;
 use std::sync::Arc;
+use std::time::Duration;
 
 use ne_protocol::audit as audit_proto;
 use ne_protocol::grpc::runtime::v1 as pb;
 use ne_protocol::grpc::runtime::v1::runtime_server::Runtime;
-use tonic::{Request, Response, Status};
+use ne_protocol::guest::MAX_VSOCK_FRAME_BYTES;
+use tokio::sync::{mpsc, oneshot};
+use tokio_stream::wrappers::ReceiverStream;
+use tokio_stream::{Stream, StreamExt};
+use tonic::{Request, Response, Status, Streaming};
 use tracing::debug;
 
-use ne_protocol::supervisor as sup;
+use ne_protocol::supervisor::{self as sup, SupervisorStreamEvent, VsockChannelFrame};
 
 use crate::core::{
     CoreError, CreateWorkspaceInput, ExecuteCommandInput, ExposePortInput, NetworkInput,
     ReadFileInput, RuntimeCore, WriteFileInput,
 };
-use crate::supervisor_client::SupervisorClientError;
+use crate::supervisor_client::{
+    STREAM_CHANNEL_CAPACITY, STREAM_SEND_TIMEOUT, SupervisorClientError, VsockChannelHandle,
+    send_within,
+};
+
+/// Response stream of `ExecuteCommandStream`.
+pub type ExecuteCommandEventStream =
+    Pin<Box<dyn Stream<Item = Result<pb::ExecuteCommandEvent, Status>> + Send + 'static>>;
+
+/// Response stream of `OpenVsockChannel`.
+pub type VsockChannelServerStream =
+    Pin<Box<dyn Stream<Item = Result<pb::VsockChannelServerMessage, Status>> + Send + 'static>>;
+
+/// How long `OpenVsockChannel` waits for the client's first (`open`)
+/// message.
+const VSOCK_OPEN_MESSAGE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Implements the `Runtime` gRPC service. Cheap to clone — shared
 /// state lives behind an `Arc`.
@@ -38,6 +59,9 @@ impl RuntimeService {
 
 #[tonic::async_trait]
 impl Runtime for RuntimeService {
+    type ExecuteCommandStreamStream = ExecuteCommandEventStream;
+    type OpenVsockChannelStream = VsockChannelServerStream;
+
     async fn ping(
         &self,
         _request: Request<pb::PingRequest>,
@@ -152,6 +176,165 @@ impl Runtime for RuntimeService {
             elapsed_ms: c.elapsed_ms,
             truncated: c.truncated,
         }))
+    }
+
+    // The stream item type is fixed by tonic: `Result<_, Status>`.
+    #[allow(clippy::result_large_err)]
+    async fn execute_command_stream(
+        &self,
+        request: Request<pb::ExecuteCommandRequest>,
+    ) -> Result<Response<Self::ExecuteCommandStreamStream>, Status> {
+        let r = request.into_inner();
+        debug!(workspace_id = %r.workspace_id, command = %r.command, "execute_command_stream received");
+        let workspace_id = r.workspace_id.clone();
+        let exec = self
+            .core
+            .execute_command_stream(ExecuteCommandInput {
+                workspace_id: r.workspace_id,
+                command: r.command,
+                args: r.args,
+                timeout_ms: r.timeout_ms,
+                guest_port: r.guest_port,
+            })
+            .await
+            .map_err(core_error_to_status)?;
+        // Dropping this stream (client cancel) drops the receiver, which
+        // closes the supervisor connection and stops the guest command.
+        let stream = exec
+            .into_events()
+            .map(move |item| stream_event_to_pb(&workspace_id, item));
+        Ok(Response::new(Box::pin(stream)))
+    }
+
+    async fn open_vsock_channel(
+        &self,
+        request: Request<Streaming<pb::VsockChannelClientMessage>>,
+    ) -> Result<Response<Self::OpenVsockChannelStream>, Status> {
+        use pb::vsock_channel_client_message::Msg;
+
+        let mut inbound = request.into_inner();
+        let first = tokio::time::timeout(VSOCK_OPEN_MESSAGE_TIMEOUT, inbound.message())
+            .await
+            .map_err(|_| Status::deadline_exceeded("no open message received"))??;
+        let Some(Msg::Open(open)) = first.and_then(|m| m.msg) else {
+            return Err(Status::invalid_argument(
+                "the first channel message must be open",
+            ));
+        };
+        debug!(workspace_id = %open.workspace_id, guest_port = open.guest_port, "open_vsock_channel received");
+        let VsockChannelHandle {
+            opened,
+            to_guest,
+            mut from_guest,
+            abort,
+        } = self
+            .core
+            .open_vsock_channel(open.workspace_id, open.guest_port)
+            .await
+            .map_err(core_error_to_status)?;
+
+        let (out_tx, out_rx) = mpsc::channel(STREAM_CHANNEL_CAPACITY);
+        let _ = out_tx
+            .send(Ok(server_message(
+                pb::vsock_channel_server_message::Event::Opened(pb::VsockChannelOpened {
+                    workspace_id: opened.workspace_id,
+                    guest_port: opened.guest_port,
+                }),
+            )))
+            .await;
+        let (outbound_done_tx, mut outbound_done_rx) = oneshot::channel::<()>();
+        let (failure_tx, mut failure_rx) = oneshot::channel::<Status>();
+
+        // Guest → client. The only task that ends the response stream, so a
+        // client-side failure and a guest-side close cannot race.
+        tokio::spawn(async move {
+            let _done = outbound_done_tx;
+            let mut failure_armed = true;
+            loop {
+                let (message, done) = tokio::select! {
+                    biased;
+                    failure = &mut failure_rx, if failure_armed => {
+                        if let Ok(status) = failure {
+                            (Err(status), true)
+                        } else {
+                            failure_armed = false;
+                            continue;
+                        }
+                    }
+                    item = from_guest.recv() => item.map_or_else(
+                        || {
+                            (
+                                Err(Status::unavailable(
+                                    "vsock channel ended without a closing frame",
+                                )),
+                                true,
+                            )
+                        },
+                        vsock_frame_to_pb,
+                    ),
+                    () = out_tx.closed() => return,
+                };
+                if !send_within(&out_tx, message).await || done {
+                    return;
+                }
+            }
+        });
+
+        // Client → guest. A half-close by the client closes the channel in
+        // an orderly way. A contract violation or an inbound transport error
+        // aborts the supervisor connection without `Closed` and ends the
+        // response stream with a status.
+        tokio::spawn(async move {
+            loop {
+                let message = tokio::select! {
+                    message = inbound.message() => message,
+                    _ = &mut outbound_done_rx => {
+                        // The response stream ended: the channel closed,
+                        // the caller cancelled, or the caller stalled.
+                        abort.abort();
+                        return;
+                    }
+                };
+                let failure = match message {
+                    Ok(Some(pb::VsockChannelClientMessage {
+                        msg: Some(Msg::Data(frame)),
+                    })) => {
+                        if frame.data.len() > MAX_VSOCK_FRAME_BYTES {
+                            Status::invalid_argument(format!(
+                                "data frame of {} bytes exceeds the {MAX_VSOCK_FRAME_BYTES}-byte bound",
+                                frame.data.len()
+                            ))
+                        } else {
+                            match tokio::time::timeout(
+                                STREAM_SEND_TIMEOUT,
+                                to_guest.send(frame.data),
+                            )
+                            .await
+                            {
+                                Ok(Ok(())) => continue,
+                                Ok(Err(_)) => return,
+                                Err(_) => Status::deadline_exceeded(
+                                    "the channel did not accept client data in time",
+                                ),
+                            }
+                        }
+                    }
+                    Ok(Some(pb::VsockChannelClientMessage {
+                        msg: Some(Msg::Open(_)),
+                    })) => Status::invalid_argument("open may be sent only as the first message"),
+                    Ok(Some(pb::VsockChannelClientMessage { msg: None })) => {
+                        Status::invalid_argument("channel message has no content")
+                    }
+                    Ok(None) => return,
+                    Err(status) => status,
+                };
+                abort.abort();
+                let _ = failure_tx.send(failure);
+                return;
+            }
+        });
+
+        Ok(Response::new(Box::pin(ReceiverStream::new(out_rx))))
     }
 
     async fn destroy_workspace(
@@ -417,6 +600,105 @@ impl Runtime for RuntimeService {
     }
 }
 
+fn server_message(event: pb::vsock_channel_server_message::Event) -> pb::VsockChannelServerMessage {
+    pb::VsockChannelServerMessage { event: Some(event) }
+}
+
+/// Map one supervisor stream item onto the gRPC event stream. Errors end the
+/// stream with a status.
+#[allow(clippy::result_large_err)]
+fn stream_event_to_pb(
+    workspace_id: &str,
+    item: Result<SupervisorStreamEvent, SupervisorClientError>,
+) -> Result<pb::ExecuteCommandEvent, Status> {
+    use pb::execute_command_event::Event;
+
+    let event = item.map_err(|e| core_error_to_status(CoreError::Transport(e)))?;
+    let chunk = event
+        .decode_chunk()
+        .map_err(|e| Status::internal(format!("supervisor stream chunk: {e}")))?;
+    let (seq, event) = match event {
+        SupervisorStreamEvent::Stdout { seq, .. } => (
+            seq,
+            Event::Stdout(pb::OutputChunk {
+                data: chunk.unwrap_or_default(),
+            }),
+        ),
+        SupervisorStreamEvent::Stderr { seq, .. } => (
+            seq,
+            Event::Stderr(pb::OutputChunk {
+                data: chunk.unwrap_or_default(),
+            }),
+        ),
+        SupervisorStreamEvent::Completed {
+            seq,
+            exit_code,
+            elapsed_ms,
+            truncated,
+            ..
+        } => (
+            seq,
+            Event::Completed(pb::CommandCompleted {
+                exit_code,
+                elapsed_ms,
+                truncated,
+            }),
+        ),
+        SupervisorStreamEvent::Error { kind, message } => {
+            return Err(kind_to_status(kind, message));
+        }
+        other => {
+            return Err(Status::internal(format!(
+                "unexpected supervisor stream event: {other:?}"
+            )));
+        }
+    };
+    Ok(pb::ExecuteCommandEvent {
+        workspace_id: workspace_id.to_string(),
+        seq,
+        event: Some(event),
+    })
+}
+
+/// Map one supervisor channel frame onto the gRPC channel stream. Returns
+/// the message and whether it ends the channel.
+fn vsock_frame_to_pb(
+    item: Result<VsockChannelFrame, SupervisorClientError>,
+) -> (Result<pb::VsockChannelServerMessage, Status>, bool) {
+    use pb::vsock_channel_server_message::Event;
+
+    let frame = match item {
+        Ok(frame) => frame,
+        Err(e) => return (Err(core_error_to_status(CoreError::Transport(e))), true),
+    };
+    match frame {
+        VsockChannelFrame::Data { .. } => match frame.decode_data() {
+            Ok(Some(data)) => (
+                Ok(server_message(Event::Data(pb::VsockChannelData { data }))),
+                false,
+            ),
+            Ok(None) => (Err(Status::internal("empty supervisor data frame")), true),
+            Err(e) => (
+                Err(Status::internal(format!("supervisor data frame: {e}"))),
+                true,
+            ),
+        },
+        VsockChannelFrame::Closed { reason } => (
+            Ok(server_message(Event::Closed(pb::VsockChannelClosed {
+                reason,
+            }))),
+            true,
+        ),
+        VsockChannelFrame::Error { kind, message } => (Err(kind_to_status(kind, message)), true),
+        other => (
+            Err(Status::internal(format!(
+                "unexpected supervisor channel frame: {other:?}"
+            ))),
+            true,
+        ),
+    }
+}
+
 fn audit_event_to_proto(e: audit_proto::AuditEvent) -> pb::AuditEvent {
     pb::AuditEvent {
         event_id: e.event_id,
@@ -446,7 +728,11 @@ fn audit_event_to_proto(e: audit_proto::AuditEvent) -> pb::AuditEvent {
 fn core_error_to_status(e: CoreError) -> Status {
     let message = e.message();
     match e {
-        CoreError::Validation(_) => Status::invalid_argument(message),
+        CoreError::Validation(_)
+        | CoreError::PayloadTooLarge(_)
+        | CoreError::Transport(SupervisorClientError::RequestTooLarge { .. }) => {
+            Status::invalid_argument(message)
+        }
         CoreError::Transport(SupervisorClientError::Io(_)) => {
             Status::unavailable(format!("supervisor io: {message}"))
         }
@@ -1461,5 +1747,11 @@ mod tests {
             .await
             .expect_err("malformed domain evidence must be rejected");
         assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    #[test]
+    fn payload_too_large_maps_to_invalid_argument() {
+        let status = core_error_to_status(CoreError::PayloadTooLarge("big".into()));
+        assert_eq!(status.code(), tonic::Code::InvalidArgument);
     }
 }

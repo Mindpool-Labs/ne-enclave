@@ -14,11 +14,78 @@ use std::time::Instant;
 use ne_protocol::supervisor::{SupervisorErrorKind, SupervisorRequest, SupervisorResponse};
 use tracing::error;
 
-use crate::supervisor_client::{SupervisorClient, SupervisorClientError};
+use crate::supervisor_client::{
+    StreamEventReceiver, SupervisorClient, SupervisorClientError, VsockChannelHandle,
+};
 
 /// Guest vsock port the `ne-guest-agent` listens on by convention.
 /// A `0` from the caller is rewritten to this.
-const DEFAULT_GUEST_PORT: u32 = 52;
+const DEFAULT_GUEST_PORT: u32 = ne_protocol::guest::DEFAULT_GUEST_AGENT_VSOCK_PORT;
+
+/// A started command stream.
+///
+/// `first` is the first event; it is never an `Error` (a first `Error` is
+/// returned as [`CoreError`] instead, so front doors can answer with a
+/// plain error status). `rest` yields the remaining events and ends after a
+/// terminal event. If `first` is `Completed`, `rest` yields nothing.
+#[derive(Debug)]
+pub struct ExecStream {
+    /// First event of the stream.
+    pub first: ne_protocol::supervisor::SupervisorStreamEvent,
+    /// Remaining events.
+    pub rest: StreamEventReceiver,
+}
+
+impl ExecStream {
+    /// All events in order, ending after the first terminal item. If the
+    /// supervisor side ends without a terminal event, the stream ends with
+    /// an error item instead of a silent close.
+    #[must_use]
+    pub fn into_events(self) -> ExecEvents {
+        ExecEvents {
+            first: Some(self.first),
+            rest: self.rest,
+            done: false,
+        }
+    }
+}
+
+/// Event stream returned by [`ExecStream::into_events`].
+#[derive(Debug)]
+pub struct ExecEvents {
+    first: Option<ne_protocol::supervisor::SupervisorStreamEvent>,
+    rest: StreamEventReceiver,
+    done: bool,
+}
+
+impl tokio_stream::Stream for ExecEvents {
+    type Item = Result<ne_protocol::supervisor::SupervisorStreamEvent, SupervisorClientError>;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        use std::task::Poll;
+        if self.done {
+            return Poll::Ready(None);
+        }
+        let item = match self.first.take() {
+            Some(first) => Ok(first),
+            None => match self.rest.poll_recv(cx) {
+                Poll::Ready(Some(item)) => item,
+                Poll::Ready(None) => Err(SupervisorClientError::Unexpected(
+                    "supervisor stream ended without a terminal event".to_string(),
+                )),
+                Poll::Pending => return Poll::Pending,
+            },
+        };
+        self.done = item.as_ref().map_or(
+            true,
+            ne_protocol::supervisor::SupervisorStreamEvent::is_terminal,
+        );
+        Poll::Ready(Some(item))
+    }
+}
 
 /// Transport-agnostic runtime operations shared by the gRPC and REST
 /// front doors. Cheap to wrap in an `Arc`; holds no per-request state.
@@ -44,6 +111,9 @@ pub enum CoreError {
     },
     /// Transport-level failure talking to the supervisor (IPC / decode).
     Transport(SupervisorClientError),
+    /// The encoded request is larger than the supervisor IPC accepts. Maps
+    /// to 413 / `InvalidArgument`.
+    PayloadTooLarge(String),
 }
 
 impl CoreError {
@@ -53,6 +123,7 @@ impl CoreError {
     pub fn code(&self) -> &'static str {
         match self {
             Self::Validation(_) => "VALIDATION",
+            Self::PayloadTooLarge(_) => "PAYLOAD_TOO_LARGE",
             Self::Supervisor { kind, .. } => supervisor_kind_code(*kind),
             Self::Transport(SupervisorClientError::Io(_)) => "SUPERVISOR_UNAVAILABLE",
             Self::Transport(SupervisorClientError::Supervisor { kind, .. }) => {
@@ -66,7 +137,7 @@ impl CoreError {
     #[must_use]
     pub fn message(&self) -> String {
         match self {
-            Self::Validation(m) => m.clone(),
+            Self::Validation(m) | Self::PayloadTooLarge(m) => m.clone(),
             Self::Supervisor { message, .. } => message.clone(),
             Self::Transport(e) => e.to_string(),
         }
@@ -363,6 +434,101 @@ impl RuntimeCore {
             SupervisorResponse::CommandCompleted(c) => Ok(c),
             other => Err(Self::unexpected("ExecuteCommand", &other)),
         }
+    }
+
+    /// Run one command inside a workspace and stream its output.
+    ///
+    /// Validates the input, defaults `guest_port` `0` to the agent port,
+    /// and waits for the first event so that an immediate rejection (unknown
+    /// workspace, unsupported profile, guest unreachable) surfaces as a
+    /// [`CoreError`]. A request whose encoded IPC line exceeds
+    /// [`ne_protocol::supervisor::MAX_IPC_REQUEST_BYTES`] fails with
+    /// [`CoreError::PayloadTooLarge`] before anything is sent.
+    pub async fn execute_command_stream(
+        &self,
+        input: ExecuteCommandInput,
+    ) -> Result<ExecStream, CoreError> {
+        use ne_protocol::supervisor::{self as sup, SupervisorStreamEvent};
+        if input.workspace_id.is_empty() {
+            return Err(CoreError::Validation(
+                "workspace_id must not be empty".into(),
+            ));
+        }
+        if input.command.is_empty() {
+            return Err(CoreError::Validation("command must not be empty".into()));
+        }
+        let guest_port = if input.guest_port == 0 {
+            DEFAULT_GUEST_PORT
+        } else {
+            input.guest_port
+        };
+        let mut rest = self
+            .supervisor
+            .run_command_stream(sup::RunCommandRequest {
+                workspace_id: input.workspace_id,
+                guest_port,
+                command: input.command,
+                args: input.args,
+                timeout_ms: input.timeout_ms,
+            })
+            .await
+            .map_err(|e| match e {
+                SupervisorClientError::RequestTooLarge { .. } => {
+                    CoreError::PayloadTooLarge(e.to_string())
+                }
+                other => CoreError::Transport(other),
+            })?;
+        match rest.recv().await {
+            Some(Ok(SupervisorStreamEvent::Error { kind, message })) => {
+                error!(?kind, %message, "supervisor rejected command stream");
+                Err(CoreError::Supervisor { kind, message })
+            }
+            Some(Ok(first)) => Ok(ExecStream { first, rest }),
+            Some(Err(e)) => Err(CoreError::Transport(e)),
+            None => Err(CoreError::Transport(SupervisorClientError::Unexpected(
+                "supervisor ended the stream without an event".into(),
+            ))),
+        }
+    }
+
+    /// Open a bounded, bidirectional byte channel to a guest vsock port.
+    ///
+    /// `guest_port` must be non-zero and must not be the guest agent port;
+    /// the supervisor checks the same rules and the execution profile.
+    pub async fn open_vsock_channel(
+        &self,
+        workspace_id: String,
+        guest_port: u32,
+    ) -> Result<VsockChannelHandle, CoreError> {
+        if workspace_id.is_empty() {
+            return Err(CoreError::Validation(
+                "workspace_id must not be empty".into(),
+            ));
+        }
+        if guest_port == 0 {
+            return Err(CoreError::Validation("guest_port must be non-zero".into()));
+        }
+        if guest_port == DEFAULT_GUEST_PORT {
+            return Err(CoreError::Validation(format!(
+                "guest_port {DEFAULT_GUEST_PORT} is the guest agent port"
+            )));
+        }
+        self.supervisor
+            .open_vsock_channel(ne_protocol::supervisor::OpenVsockChannelRequest {
+                workspace_id,
+                guest_port,
+            })
+            .await
+            .map_err(|e| match e {
+                SupervisorClientError::Supervisor { kind, message } => {
+                    error!(?kind, %message, "supervisor rejected vsock channel");
+                    CoreError::Supervisor { kind, message }
+                }
+                SupervisorClientError::RequestTooLarge { .. } => {
+                    CoreError::PayloadTooLarge(e.to_string())
+                }
+                other => CoreError::Transport(other),
+            })
     }
 
     /// Atomically write a file inside a workspace.
@@ -995,5 +1161,77 @@ mod tests {
             .await
             .expect_err("must fail");
         assert_eq!(err.code(), "WORKSPACE_NOT_FOUND");
+    }
+
+    fn stream_stdout(seq: u64) -> ne_protocol::supervisor::SupervisorStreamEvent {
+        ne_protocol::supervisor::SupervisorStreamEvent::Stdout {
+            seq,
+            data_b64: "eA==".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn exec_events_end_with_an_error_when_no_terminal_event_arrives() {
+        use tokio_stream::StreamExt;
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        tx.send(Ok(stream_stdout(2))).await.expect("send");
+        drop(tx);
+        let events: Vec<_> = ExecStream {
+            first: stream_stdout(1),
+            rest: rx,
+        }
+        .into_events()
+        .collect()
+        .await;
+        assert_eq!(events.len(), 3);
+        assert!(events[0].is_ok() && events[1].is_ok());
+        assert!(matches!(
+            events[2],
+            Err(SupervisorClientError::Unexpected(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn exec_events_stop_after_the_terminal_event() {
+        use tokio_stream::StreamExt;
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        tx.send(Ok(
+            ne_protocol::supervisor::SupervisorStreamEvent::Completed {
+                seq: 2,
+                workspace_id: "w".into(),
+                exit_code: 0,
+                elapsed_ms: 1,
+                truncated: false,
+            },
+        ))
+        .await
+        .expect("send");
+        tx.send(Ok(stream_stdout(3))).await.expect("send");
+        let events: Vec<_> = ExecStream {
+            first: stream_stdout(1),
+            rest: rx,
+        }
+        .into_events()
+        .collect()
+        .await;
+        assert_eq!(events.len(), 2, "nothing follows the terminal event");
+    }
+
+    #[tokio::test]
+    async fn oversized_stream_request_is_rejected_before_ipc() {
+        let tmp = tempfile::tempdir().expect("tmpdir");
+        let core = RuntimeCore::new(SupervisorClient::new(tmp.path().join("absent.sock")));
+        let err = core
+            .execute_command_stream(ExecuteCommandInput {
+                workspace_id: "w".into(),
+                command: "/bin/echo".into(),
+                args: vec!["a".repeat(ne_protocol::supervisor::MAX_IPC_REQUEST_BYTES)],
+                timeout_ms: 0,
+                guest_port: 0,
+            })
+            .await
+            .expect_err("oversized");
+        assert!(matches!(err, CoreError::PayloadTooLarge(_)), "got {err:?}");
+        assert_eq!(err.code(), "PAYLOAD_TOO_LARGE");
     }
 }

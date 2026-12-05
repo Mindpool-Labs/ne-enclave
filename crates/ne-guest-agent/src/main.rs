@@ -22,6 +22,10 @@
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used, clippy::panic))]
 
 mod files;
+// Built on every platform so its tests run off-Linux; only `linux_main`
+// calls it.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+mod stream;
 
 // Intentional user-facing stderr — this binary should not be invoked
 // on macOS, and the message tells a developer what they're missing.
