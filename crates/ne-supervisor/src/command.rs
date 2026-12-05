@@ -85,6 +85,7 @@ fn capacity_message(workspace_id: &str) -> String {
     format!("streaming capacity reached on this host or for workspace {workspace_id}")
 }
 
+#[allow(dead_code)]
 fn replaced(workspace_id: &str) -> (SupervisorErrorKind, String) {
     (
         SupervisorErrorKind::WorkspaceNotFound,
