@@ -29,10 +29,10 @@ path = "src/lib.rs"
 [dependencies]
 # Fork SHA pin lives here only; bump in this file when we ship upstream
 # changes to the Mindpool-Labs/OpenShell PII engine.
-openshell-pii = { git = "https://github.com/Mindpool-Labs/OpenShell.git", rev = "70328542941838612a75b62c3cc365e01594c0c3" }
+openshell-pii = { git = "https://github.com/Mindpool-Labs/OpenShell.git", rev = "bb1b0887d0e86b12a24aac04553e9f68b3f538fe" }
 # Package-registry supply-chain engine (denylist, version pins, license
 # hook, OSV lookup). Same OpenShell rev as openshell-pii.
-openshell-supply-chain = { git = "https://github.com/Mindpool-Labs/OpenShell.git", rev = "70328542941838612a75b62c3cc365e01594c0c3" }
+openshell-supply-chain = { git = "https://github.com/Mindpool-Labs/OpenShell.git", rev = "bb1b0887d0e86b12a24aac04553e9f68b3f538fe" }
 
 tokio = { workspace = true }
 clap = { workspace = true }

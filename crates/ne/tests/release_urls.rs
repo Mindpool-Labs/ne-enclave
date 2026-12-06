@@ -108,7 +108,7 @@ fn openshell_dependency_pins_the_canonical_fork() {
     // The pinned rev is the security-relevant half: rewiring the URL must never
     // silently move the commit the build resolves to.
     assert!(
-        manifest.contains("70328542941838612a75b62c3cc365e01594c0c3"),
+        manifest.contains("bb1b0887d0e86b12a24aac04553e9f68b3f538fe"),
         "openshell-pii rev pin must be unchanged by any URL rewrite"
     );
 }
