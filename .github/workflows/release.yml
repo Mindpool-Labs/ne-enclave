@@ -144,6 +144,8 @@ jobs:
           -p ne-enclave
           --features confidential-cvm
       - name: Build pinned OpenShell sandbox (static musl)
+        env:
+          RUSTFLAGS: ""
         run: |
           set -euo pipefail
           git clone https://github.com/Mindpool-Labs/OpenShell.git "$RUNNER_TEMP/OpenShell"

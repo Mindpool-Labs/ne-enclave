@@ -130,6 +130,7 @@ async fn main() -> Result<()> {
                 policy: a.policy,
                 max_body_bytes: a.max_body_bytes,
                 emit_audit_stdout: a.emit_audit_stdout,
+                ca_cert_out: a.ca_cert_out,
             })
             .await
         }

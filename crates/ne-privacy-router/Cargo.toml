@@ -49,6 +49,16 @@ hyper-util = { version = "0.1", features = ["tokio", "server-auto", "client", "c
 http = "1.2"
 http-body-util = "0.1"
 
+# TLS interception for CONNECT tunnels. Ring provider only (musl-safe);
+# every version is already pinned in the workspace or Cargo.lock.
+rustls = { workspace = true }
+tokio-rustls = { workspace = true }
+rcgen = { workspace = true }
+hyper-rustls = { workspace = true, features = ["ring", "http1", "tls12"] }
+webpki-roots = { workspace = true }
+# Certificate validity bounds for the ephemeral CA and leaves.
+time = { workspace = true }
+
 # YAML policy loader.
 serde = { workspace = true }
 serde_yaml = "0.9"
