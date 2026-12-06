@@ -13,7 +13,11 @@
 //! header — the iptables DNAT rule rewrites the
 //! kernel-level destination to the proxy without touching the
 //! application-level URI, so `Host:` still names the workspace's
-//! intended endpoint.
+//! intended endpoint. Only origin-form request targets are accepted.
+//!
+//! Audit lines and log fields carry the URI path, never the query string,
+//! because a query can hold signed URLs or tokens. The upstream request
+//! keeps the query so the upstream sees the same target the client sent.
 //!
 //! The module is split into a small pure core ([`scan_body`]) and the
 //! hyper-driven I/O ([`serve`], [`handle_request`], [`forward`]) so the
@@ -29,7 +33,10 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
-use http::header::{CONTENT_LENGTH, CONTENT_TYPE, HOST};
+use http::header::{
+    CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, HOST, HeaderName, PROXY_AUTHENTICATE,
+    PROXY_AUTHORIZATION, TE, TRAILER, TRANSFER_ENCODING, UPGRADE,
+};
 use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
 use hyper::body::Body;
 use hyper::server::conn::http1;
@@ -38,10 +45,16 @@ use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::{TokioExecutor, TokioIo};
+use openshell_supply_chain::SupplyChainPolicy;
 use thiserror::Error;
 use tokio::net::TcpListener;
 use tracing::{debug, info, warn};
 
+use crate::credentials::{CredentialGate, CredentialOutcome, CredentialRule};
+use crate::host::{self, Authority};
+use crate::supply_chain::{
+    RegistryDecision, RegistryOutcome, SupplyChainConfigError, SupplyChainGate,
+};
 use crate::{PiiApplyResult, PiiEngine};
 
 /// Default hard cap on body buffering. The effective cap for a request
@@ -51,25 +64,30 @@ use crate::{PiiApplyResult, PiiEngine};
 /// scan it.
 pub const DEFAULT_MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
 
+/// Reason text for a `Host:` header that is missing, repeated, or malformed.
+const HOST_REJECTED: &str = "invalid Host header";
+/// Reason text for a request target that carries its own authority.
+const ABSOLUTE_FORM_REJECTED: &str = "absolute-form request target is not accepted";
+
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
-/// Why the proxy could not buffer an inbound request body.
+/// Why the proxy could not buffer a message body.
 #[derive(Debug, Error)]
 pub enum BodyReadError {
     /// The body is larger than the buffering cap.
-    #[error("request body exceeds the {limit}-byte limit")]
+    #[error("body exceeds the {limit}-byte limit")]
     TooLarge {
         /// The cap that the body exceeded, in bytes.
         limit: usize,
     },
     /// The body stream failed before the end of the body.
-    #[error("failed to read request body: {0}")]
+    #[error("failed to read body: {0}")]
     Read(#[source] BoxError),
 }
 
 /// Buffer `body` in memory, reading at most `limit` bytes.
 ///
-/// The declared length is checked first, so a request that announces an
+/// The declared length is checked first, so a message that announces an
 /// oversize body is rejected before the proxy reads any of it. A body
 /// with no declared length is read through a length-limited wrapper,
 /// which stops at the first frame that crosses `limit`. In both cases
@@ -149,8 +167,12 @@ pub struct ProxyState {
     client: Client<HttpConnector, Full<Bytes>>,
     max_body_bytes: usize,
     audit_stdout: bool,
+    credentials: CredentialGate,
+    supply_chain: Option<SupplyChainGate>,
     #[cfg(test)]
     recorded_decisions: std::sync::Mutex<Vec<Decision>>,
+    #[cfg(test)]
+    recorded_lines: std::sync::Mutex<Vec<String>>,
 }
 
 impl ProxyState {
@@ -159,6 +181,8 @@ impl ProxyState {
     /// off; the supervisor flips it on via [`Self::with_audit_stdout`]
     /// when spawning the binary inside a workspace netns so each
     /// decision lands as a JSON line in the signed audit chain.
+    /// No credential rules and no supply-chain gate are active until
+    /// [`Self::with_credentials`] or [`Self::with_supply_chain`] is called.
     #[must_use]
     pub fn new(engine: Arc<PiiEngine>, max_body_bytes: usize) -> Self {
         let client = Client::builder(TokioExecutor::new()).build_http();
@@ -167,13 +191,17 @@ impl ProxyState {
             client,
             max_body_bytes,
             audit_stdout: false,
+            credentials: CredentialGate::default(),
+            supply_chain: None,
             #[cfg(test)]
             recorded_decisions: std::sync::Mutex::new(Vec::new()),
+            #[cfg(test)]
+            recorded_lines: std::sync::Mutex::new(Vec::new()),
         }
     }
 
     /// Enable stdout audit emission. One JSON line per request,
-    /// shape pinned by [`emit_decision`]; the supervisor's stdout
+    /// shape pinned by [`decision_line`]; the supervisor's stdout
     /// relay (`relay_privacy_audit_lines`) signs each line into the
     /// audit chain. Off-by-default keeps the binary usable
     /// standalone without polluting stdout for non-supervised
@@ -182,6 +210,45 @@ impl ProxyState {
     pub fn with_audit_stdout(mut self, on: bool) -> Self {
         self.audit_stdout = on;
         self
+    }
+
+    /// Attach egress credential rewrite rules. Rules are validated and
+    /// their secrets loaded by [`crate::credentials::build_rules`].
+    #[must_use]
+    pub fn with_credentials(mut self, rules: Vec<CredentialRule>) -> Self {
+        self.credentials = CredentialGate::new(rules);
+        self
+    }
+
+    /// Attach the package-registry supply-chain gate built from `policy`.
+    ///
+    /// Fails when the policy's enforcement mode is not `audit` or `enforce`,
+    /// or when enforce mode is combined with an unenforced license policy.
+    pub fn with_supply_chain(
+        mut self,
+        policy: &SupplyChainPolicy,
+    ) -> Result<Self, SupplyChainConfigError> {
+        self.supply_chain = Some(SupplyChainGate::new(policy)?);
+        Ok(self)
+    }
+
+    /// Write one audit JSON line. The line is already built; this only
+    /// records it (tests) and writes it to stdout when audit output is on.
+    fn emit_line(&self, built: Result<String, serde_json::Error>) {
+        match built {
+            Ok(line) => {
+                #[cfg(test)]
+                if let Ok(mut lines) = self.recorded_lines.lock() {
+                    lines.push(line.clone());
+                }
+                if self.audit_stdout
+                    && let Err(e) = write_stdout_line(&line)
+                {
+                    warn!(error = %e, "failed to write audit line to stdout");
+                }
+            }
+            Err(e) => warn!(error = %e, "failed to serialize audit line"),
+        }
     }
 
     /// Engine accessor — primarily intended for tests and audit hooks.
@@ -205,11 +272,7 @@ impl ProxyState {
         if let Ok(mut recorded) = self.recorded_decisions.lock() {
             recorded.push(decision);
         }
-        if self.audit_stdout
-            && let Err(e) = emit_decision(host, path, method, decision)
-        {
-            warn!(error = %e, "failed to write audit decision to stdout");
-        }
+        self.emit_line(decision_line(host, path, method, decision, now_ms()));
     }
 }
 
@@ -259,32 +322,52 @@ fn is_transient_accept_error(e: &std::io::Error) -> bool {
     )
 }
 
-/// Handle a single inbound request: recover destination from `Host:`,
-/// buffer the body up to [`ProxyState::body_limit`], scan it, then
-/// forward or block. A body over the limit fails closed with 413 and a
-/// blocked decision; the proxy does not forward what it cannot scan.
+/// Handle a single inbound request.
+///
+/// Order of checks:
+///
+/// 1. Require exactly one `Host:` header, parse it strictly, and reject
+///    absolute-form request targets. A failure gets 400.
+/// 2. Buffer the body up to [`ProxyState::body_limit`]. Oversize gets 413.
+/// 3. PII scan. A blocked body gets 403.
+/// 4. Package-registry supply-chain gate, run on the URI path only. A denied
+///    registry request gets 403.
+/// 5. Credential rewrite. A placeholder sent to a destination outside its
+///    allowlist, or a duplicated credential header, gets 403.
+/// 6. Forward upstream with the rewritten headers and the scanned body.
+///
+/// A request stopped at any step is never forwarded.
 pub async fn handle_request<B>(state: Arc<ProxyState>, req: Request<B>) -> Response<Full<Bytes>>
 where
     B: Body,
     B::Error: Into<BoxError>,
 {
     let method = req.method().clone();
-    let path = req
+    let method_str = method.as_str().to_string();
+    // Audit and logs use the path only. The query can carry secrets.
+    let path = req.uri().path().to_string();
+    // The upstream request keeps the query so the upstream sees the target.
+    let target = req
         .uri()
         .path_and_query()
         .map(|pq| pq.as_str().to_string())
         .unwrap_or_default();
-    let headers = req.headers().clone();
+    let mut headers = req.headers().clone();
 
-    let host = match headers.get(HOST).and_then(|v| v.to_str().ok()) {
-        Some(h) if !h.is_empty() => h.to_string(),
-        _ => {
-            warn!("missing or invalid Host header on inbound request; rejecting");
-            return error_response(StatusCode::BAD_REQUEST, "missing Host header");
+    let (host, authority) = match destination(&req) {
+        Ok(found) => found,
+        Err(message) => {
+            warn!(reason = message, "rejecting inbound request");
+            state.record_decision(
+                &safe_audit_host(&req),
+                &path,
+                &method_str,
+                Decision::Blocked { detection_count: 0 },
+            );
+            return error_response(StatusCode::BAD_REQUEST, message);
         }
     };
 
-    let method_str = method.as_str().to_string();
     let body_bytes = match read_body_bounded(req.into_body(), state.body_limit()).await {
         Ok(bytes) => bytes,
         Err(BodyReadError::TooLarge { limit }) => {
@@ -309,37 +392,174 @@ where
         scan_body(&state.engine, &body_bytes)
     };
 
-    let decision = match &outcome {
-        ScanOutcome::Passthrough => Decision::Allowed { detection_count: 0 },
-        ScanOutcome::Audited { count } => Decision::Audited {
-            detection_count: *count,
-        },
-        ScanOutcome::Redacted { count, .. } => Decision::Redacted {
-            redaction_count: *count,
-        },
-        ScanOutcome::Blocked { detection_count } => Decision::Blocked {
-            detection_count: *detection_count,
-        },
-    };
-    state.record_decision(&host, &path, &method_str, decision);
-
-    match outcome {
-        ScanOutcome::Passthrough => {
-            forward(&state, method, &host, &path, &headers, body_bytes).await
-        }
+    let (pii_decision, forwarded_body) = match outcome {
+        ScanOutcome::Passthrough => (Decision::Allowed { detection_count: 0 }, body_bytes),
         ScanOutcome::Audited { count } => {
             info!(host = %host, pii_action = "audit", detections = count, "PII audited");
-            forward(&state, method, &host, &path, &headers, body_bytes).await
+            (
+                Decision::Audited {
+                    detection_count: count,
+                },
+                body_bytes,
+            )
         }
         ScanOutcome::Redacted { body, count } => {
             info!(host = %host, pii_action = "redact", redactions = count, "PII redacted");
-            forward(&state, method, &host, &path, &headers, Bytes::from(body)).await
+            (
+                Decision::Redacted {
+                    redaction_count: count,
+                },
+                Bytes::from(body),
+            )
         }
         ScanOutcome::Blocked { detection_count } => {
             info!(host = %host, pii_action = "block", detections = detection_count, "PII blocked");
-            blocked_response(detection_count)
+            state.record_decision(
+                &host,
+                &path,
+                &method_str,
+                Decision::Blocked { detection_count },
+            );
+            return blocked_response(detection_count);
+        }
+    };
+
+    if let Some(gate) = &state.supply_chain
+        && let Some(registry) = gate.check(&authority.host, &path).await
+    {
+        state.emit_line(supply_chain_decision_line(
+            &host,
+            &path,
+            &method_str,
+            &registry,
+            now_ms(),
+        ));
+        match registry.outcome {
+            RegistryOutcome::Denied => {
+                warn!(
+                    host = %host,
+                    ecosystem = %registry.ecosystem,
+                    package = %registry.package,
+                    "supply-chain policy denied registry request"
+                );
+                return supply_chain_blocked_response(&registry);
+            }
+            RegistryOutcome::Audited => {
+                info!(
+                    host = %host,
+                    ecosystem = %registry.ecosystem,
+                    package = %registry.package,
+                    "supply-chain policy violation audited; forwarding"
+                );
+            }
+            RegistryOutcome::Allowed => {}
         }
     }
+
+    match state.credentials.apply(&authority, &mut headers) {
+        CredentialOutcome::NoMatch => {}
+        CredentialOutcome::Rewritten { rules } => {
+            let names: Vec<&str> = rules.iter().map(String::as_str).collect();
+            state.emit_line(credential_decision_line(
+                &host,
+                &path,
+                &method_str,
+                &names,
+                now_ms(),
+            ));
+        }
+        CredentialOutcome::Denied { rule, reason } => {
+            warn!(
+                host = %host,
+                rule = %rule,
+                reason = reason.reason(),
+                "credential rewrite refused; request blocked"
+            );
+            state.record_decision(
+                &host,
+                &path,
+                &method_str,
+                Decision::Blocked { detection_count: 0 },
+            );
+            return credential_blocked_response();
+        }
+    }
+
+    state.record_decision(&host, &path, &method_str, pii_decision);
+    forward(&state, method, &host, &target, &headers, forwarded_body).await
+}
+
+/// Read the single `Host:` header and the request target. Returns the raw
+/// header value and its parsed `(host, port)`.
+fn destination<B>(req: &Request<B>) -> Result<(String, Authority), &'static str> {
+    let mut values = req.headers().get_all(HOST).iter();
+    let (Some(first), None) = (values.next(), values.next()) else {
+        return Err(HOST_REJECTED);
+    };
+    if req.uri().authority().is_some() {
+        return Err(ABSOLUTE_FORM_REJECTED);
+    }
+    let raw = first.to_str().map_err(|_| HOST_REJECTED)?;
+    let authority = host::authority(raw).map_err(|_| HOST_REJECTED)?;
+    Ok((raw.to_string(), authority))
+}
+
+/// The `Host:` value for an audit line on a rejected request. Empty unless
+/// the first value parses, so a malformed value never reaches the audit chain.
+fn safe_audit_host<B>(req: &Request<B>) -> String {
+    req.headers()
+        .get(HOST)
+        .and_then(|v| v.to_str().ok())
+        .filter(|h| host::authority(h).is_ok())
+        .unwrap_or("")
+        .to_string()
+}
+
+/// Remove hop-by-hop headers, headers named by `Connection`, and any stale
+/// `Content-Length`. The proxy re-frames every message it forwards.
+pub fn strip_hop_by_hop(headers: &mut hyper::HeaderMap) {
+    let named: Vec<HeaderName> = headers
+        .get_all(CONNECTION)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .filter_map(|token| HeaderName::from_bytes(token.trim().as_bytes()).ok())
+        .collect();
+    for name in named {
+        headers.remove(name);
+    }
+    for name in [
+        CONNECTION,
+        CONTENT_LENGTH,
+        HeaderName::from_static("keep-alive"),
+        PROXY_AUTHENTICATE,
+        PROXY_AUTHORIZATION,
+        TE,
+        TRAILER,
+        TRANSFER_ENCODING,
+        UPGRADE,
+    ] {
+        headers.remove(name);
+    }
+}
+
+/// Current wall-clock time in milliseconds since the Unix epoch.
+fn now_ms() -> u64 {
+    u64::try_from(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis(),
+    )
+    .unwrap_or(u64::MAX)
+}
+
+/// Write one audit line to stdout and flush it.
+fn write_stdout_line(line: &str) -> std::io::Result<()> {
+    let mut out = std::io::stdout().lock();
+    out.write_all(line.as_bytes())?;
+    out.write_all(b"\n")?;
+    out.flush()
 }
 
 /// Decision categories surfaced for audit emission.
@@ -389,20 +609,55 @@ pub fn emit_decision(
     method: &str,
     decision: Decision,
 ) -> std::io::Result<()> {
-    let timestamp_ms = u64::try_from(
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis(),
-    )
-    .unwrap_or(u64::MAX);
-    let line = decision_line(host, path, method, decision, timestamp_ms)
+    let line = decision_line(host, path, method, decision, now_ms())
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    let mut out = std::io::stdout().lock();
-    out.write_all(line.as_bytes())?;
-    out.write_all(b"\n")?;
-    out.flush()?;
-    Ok(())
+    write_stdout_line(&line)
+}
+
+/// Audit line for a credential placeholder that was rewritten.
+///
+/// Carries the host, path, method, and rule names only. It never
+/// carries the placeholder or the secret, and no field is taken from the
+/// header values. The `decision` is `allowed`, because the request was
+/// forwarded; `kind` tells this line apart from a PII decision.
+pub fn credential_decision_line(
+    host: &str,
+    path: &str,
+    method: &str,
+    rules: &[&str],
+    timestamp_ms: u64,
+) -> Result<String, serde_json::Error> {
+    serde_json::to_string(&serde_json::json!({
+        "kind": "credential_decision",
+        "timestamp_ms": timestamp_ms,
+        "host": host,
+        "path": path,
+        "method": method,
+        "decision": "allowed",
+        "rules": rules,
+    }))
+}
+
+/// Audit line for one package-registry supply-chain evaluation.
+pub fn supply_chain_decision_line(
+    host: &str,
+    path: &str,
+    method: &str,
+    registry: &RegistryDecision,
+    timestamp_ms: u64,
+) -> Result<String, serde_json::Error> {
+    serde_json::to_string(&serde_json::json!({
+        "kind": "supply_chain_decision",
+        "timestamp_ms": timestamp_ms,
+        "host": host,
+        "path": path,
+        "method": method,
+        "decision": registry.outcome.audit_decision(),
+        "ecosystem": registry.ecosystem,
+        "package": registry.package,
+        "version": registry.version,
+        "reason": registry.reason,
+    }))
 }
 
 /// Pure JSON-line builder. Split out from [`emit_decision`] so tests
@@ -437,54 +692,65 @@ async fn forward(
     state: &ProxyState,
     method: Method,
     host: &str,
-    path: &str,
+    target: &str,
     headers: &hyper::HeaderMap,
     body: Bytes,
 ) -> Response<Full<Bytes>> {
-    let uri = format!("http://{host}{path}");
+    let uri = format!("http://{host}{target}");
+    let mut outbound = headers.clone();
+    strip_hop_by_hop(&mut outbound);
     let mut builder = Request::builder().method(method).uri(&uri);
-    for (key, value) in headers {
+    for (key, value) in &outbound {
         if key != HOST {
             builder = builder.header(key, value);
         }
     }
-    // Replace Content-Length in case redaction modified the body.
+    // The body may have been redacted, so the length is always recomputed.
     builder = builder.header(CONTENT_LENGTH, body.len());
 
     let req = match builder.body(Full::new(body)) {
         Ok(r) => r,
         Err(e) => {
-            warn!(error = %e, uri = %uri, "failed to build upstream request");
+            warn!(error = %e, host = %host, "failed to build upstream request");
             return error_response(StatusCode::BAD_GATEWAY, "could not build upstream request");
         }
     };
 
     match state.client.request(req).await {
-        Ok(resp) => {
-            let status = resp.status();
-            let resp_headers = resp.headers().clone();
-            let resp_body = resp
-                .collect()
-                .await
-                .map(http_body_util::Collected::to_bytes)
-                .unwrap_or_default();
-            let mut out = Response::builder().status(status);
-            for (key, value) in &resp_headers {
-                out = out.header(key, value);
-            }
-            match out.body(Full::new(resp_body)) {
-                Ok(r) => r,
-                Err(e) => {
-                    warn!(error = %e, "failed to build response back to client");
-                    error_response(StatusCode::BAD_GATEWAY, "could not build response")
-                }
-            }
-        }
+        Ok(resp) => relay_response(resp, state.max_body_bytes).await,
         Err(e) => {
-            warn!(error = %e, uri = %uri, "upstream request failed");
+            warn!(error = %e, host = %host, "upstream request failed");
             error_response(StatusCode::BAD_GATEWAY, "upstream request failed")
         }
     }
+}
+
+/// Turn an upstream response into the response sent to the client.
+///
+/// The body is read up to `limit` bytes. A body over the cap, or one that
+/// fails to read, gets 502 rather than an empty success.
+async fn relay_response<B>(resp: Response<B>, limit: usize) -> Response<Full<Bytes>>
+where
+    B: Body,
+    B::Error: Into<BoxError>,
+{
+    let (parts, body) = resp.into_parts();
+    let mut headers = parts.headers;
+    strip_hop_by_hop(&mut headers);
+    let bytes = match read_body_bounded(body, limit).await {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            warn!(error = %e, "upstream response body was not relayed");
+            return error_response(
+                StatusCode::BAD_GATEWAY,
+                "upstream response could not be relayed",
+            );
+        }
+    };
+    let mut out = Response::new(Full::new(bytes));
+    *out.status_mut() = parts.status;
+    *out.headers_mut() = headers;
+    out
 }
 
 fn error_response(status: StatusCode, message: &str) -> Response<Full<Bytes>> {
@@ -510,6 +776,33 @@ fn payload_too_large_response(limit: usize) -> Response<Full<Bytes>> {
     json_response(StatusCode::PAYLOAD_TOO_LARGE, &body)
 }
 
+/// 403 for a credential rewrite refused. The body names no rule, host,
+/// or header, so a probing workspace learns nothing about the policy.
+fn credential_blocked_response() -> Response<Full<Bytes>> {
+    let body = serde_json::json!({
+        "error": {
+            "type": "credential_policy_violation",
+            "code": "credential_blocked",
+        }
+    })
+    .to_string();
+    json_response(StatusCode::FORBIDDEN, &body)
+}
+
+/// 403 for a package-registry request denied by the supply-chain policy.
+fn supply_chain_blocked_response(registry: &RegistryDecision) -> Response<Full<Bytes>> {
+    let body = serde_json::json!({
+        "error": {
+            "type": "supply_chain_policy_violation",
+            "code": "supply_chain_blocked",
+            "ecosystem": registry.ecosystem,
+            "reason": registry.reason,
+        }
+    })
+    .to_string();
+    json_response(StatusCode::FORBIDDEN, &body)
+}
+
 fn json_response(status: StatusCode, body: &str) -> Response<Full<Bytes>> {
     // Builder failures here are structurally impossible (status known,
     // headers known, body known), but we still avoid expect/unwrap.
@@ -527,6 +820,9 @@ fn json_response(status: StatusCode, body: &str) -> Response<Full<Bytes>> {
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
+    use std::net::SocketAddr;
+
+    use http::header::{AUTHORIZATION, HeaderValue};
 
     use super::*;
     use crate::{EntityType, PiiAction, PiiPolicy};
@@ -636,6 +932,21 @@ mod tests {
             std::task::Poll::Ready(Some(Ok(hyper::body::Frame::data(Bytes::from_static(
                 &[b'a'; 64],
             )))))
+        }
+    }
+
+    /// A body whose stream fails on the first poll.
+    struct FailingBody;
+
+    impl Body for FailingBody {
+        type Data = Bytes;
+        type Error = std::io::Error;
+
+        fn poll_frame(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<Result<hyper::body::Frame<Bytes>, std::io::Error>>> {
+            std::task::Poll::Ready(Some(Err(std::io::Error::other("stream broke"))))
         }
     }
 
@@ -834,6 +1145,631 @@ mod tests {
         match scan_body(&engine, b"card 4111-1111-1111-1111 please") {
             ScanOutcome::Blocked { .. } => {}
             other => panic!("credit_card override should block, got {other:?}"),
+        }
+    }
+
+    const CRED_PLACEHOLDER: &str = "ne-placeholder-proxy-test-4d1c";
+    const CRED_SECRET: &str = "sk-proxy-test-REAL-SECRET-9e8d";
+
+    fn recorded_lines(state: &ProxyState) -> Vec<String> {
+        state.recorded_lines.lock().expect("lock").clone()
+    }
+
+    fn credential_rules(allowed_hosts: &[&str]) -> Vec<CredentialRule> {
+        static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let mut secret = std::env::temp_dir();
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        secret.push(format!("ne-proxy-test-{}-{seq}.secret", std::process::id()));
+        std::fs::write(&secret, format!("{CRED_SECRET}\n")).expect("write secret");
+        let cfg = crate::credentials::CredentialRuleConfig {
+            name: "test-api".to_string(),
+            header_name: "Authorization".to_string(),
+            placeholder: CRED_PLACEHOLDER.to_string(),
+            allowed_hosts: allowed_hosts.iter().map(|h| (*h).to_string()).collect(),
+            secret: crate::credentials::SecretSourceConfig {
+                env: None,
+                file: Some(secret),
+            },
+        };
+        crate::credentials::build_rules(&[cfg]).expect("rules")
+    }
+
+    /// Local upstream that answers every request with the raw request text
+    /// it received. Lets a test read the headers the proxy forwarded.
+    async fn spawn_echo_upstream() -> SocketAddr {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf: Vec<u8> = Vec::new();
+                    let mut tmp = [0_u8; 1024];
+                    // Read the head, then the declared body, so the socket
+                    // closes with nothing unread (an unread body would
+                    // reset the connection before the proxy reads the reply).
+                    let head_end = loop {
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos + 4;
+                        }
+                        match sock.read(&mut tmp).await {
+                            Ok(0) | Err(_) => break buf.len(),
+                            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&buf[..head_end.min(buf.len())])
+                        .to_ascii_lowercase();
+                    let content_length = head
+                        .lines()
+                        .find_map(|l| l.strip_prefix("content-length:"))
+                        .and_then(|v| v.trim().parse::<usize>().ok())
+                        .unwrap_or(0);
+                    while buf.len() < head_end + content_length {
+                        match sock.read(&mut tmp).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                        }
+                    }
+                    let body = String::from_utf8_lossy(&buf).to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+        addr
+    }
+
+    fn post_with_auth(host: &str, auth: &str) -> Request<Full<Bytes>> {
+        Request::builder()
+            .method("POST")
+            .uri("/v1/x")
+            .header(HOST, host)
+            .header(AUTHORIZATION, auth)
+            .body(Full::new(Bytes::from_static(b"hi")))
+            .expect("request")
+    }
+
+    #[tokio::test]
+    async fn allowed_host_gets_secret_on_the_wire_and_no_secret_in_audit() {
+        let upstream = spawn_echo_upstream().await;
+        let allowed = upstream.to_string();
+        let state = Arc::new(
+            ProxyState::new(Arc::new(engine_with("audit", &[])), 1024)
+                .with_credentials(credential_rules(&[allowed.as_str()])),
+        );
+        let req = post_with_auth(&allowed, &format!("Bearer {CRED_PLACEHOLDER}"));
+        let resp = handle_request(state.clone(), req).await;
+
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = resp.collect().await.expect("body").to_bytes();
+        let echoed = String::from_utf8_lossy(&body).to_string();
+        assert!(
+            echoed.contains(&format!("Bearer {CRED_SECRET}")),
+            "upstream did not receive the rewritten secret: {echoed}",
+        );
+        assert!(!echoed.contains(CRED_PLACEHOLDER));
+
+        let lines = recorded_lines(&state);
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("\"kind\":\"credential_decision\"")
+                    && l.contains("\"decision\":\"allowed\"")),
+            "no rewritten credential decision recorded: {lines:?}",
+        );
+        for line in &lines {
+            assert!(!line.contains(CRED_SECRET), "secret in audit line: {line}");
+            assert!(
+                !line.contains(CRED_PLACEHOLDER),
+                "placeholder in audit line: {line}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn disallowed_host_with_placeholder_is_403_and_not_forwarded() {
+        let state = Arc::new(
+            ProxyState::new(Arc::new(engine_with("audit", &[])), 1024)
+                .with_credentials(credential_rules(&["api.allowed.example"])),
+        );
+        // Port 1 has no listener. A 403 proves the request never reached forward.
+        let req = post_with_auth("evil.example:1", &format!("Bearer {CRED_PLACEHOLDER}"));
+        let resp = handle_request(state.clone(), req).await;
+
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        let body = resp.collect().await.expect("body").to_bytes();
+        let text = String::from_utf8_lossy(&body).to_string();
+        assert!(text.contains("credential_blocked"));
+        assert!(!text.contains(CRED_SECRET));
+        assert!(
+            !text.contains("test-api"),
+            "rule name leaked to client: {text}"
+        );
+        assert_eq!(
+            recorded(&state),
+            vec![Decision::Blocked { detection_count: 0 }],
+        );
+        for line in recorded_lines(&state) {
+            assert!(!line.contains(CRED_SECRET) && !line.contains(CRED_PLACEHOLDER));
+        }
+    }
+
+    #[tokio::test]
+    async fn allowed_host_match_requires_exact_port() {
+        let upstream = spawn_echo_upstream().await;
+        let exact = upstream.to_string();
+
+        // Same host and port: the secret is released.
+        let state = Arc::new(
+            ProxyState::new(Arc::new(engine_with("audit", &[])), 1024)
+                .with_credentials(credential_rules(&[exact.as_str()])),
+        );
+        assert_eq!(
+            handle_request(
+                state.clone(),
+                post_with_auth(&exact, &format!("Bearer {CRED_PLACEHOLDER}")),
+            )
+            .await
+            .status(),
+            StatusCode::OK,
+        );
+
+        // Same host, allowlist entry without this port (port 80): fail closed.
+        let state = Arc::new(
+            ProxyState::new(Arc::new(engine_with("audit", &[])), 1024)
+                .with_credentials(credential_rules(&["127.0.0.1"])),
+        );
+        assert_eq!(
+            handle_request(
+                state.clone(),
+                post_with_auth(&exact, &format!("Bearer {CRED_PLACEHOLDER}")),
+            )
+            .await
+            .status(),
+            StatusCode::FORBIDDEN,
+        );
+    }
+
+    #[tokio::test]
+    async fn request_to_other_port_is_403_without_forward() {
+        // The allowlist names api.example.com on port 80 and on port 8080.
+        // Port 9090 matches neither, so the request is refused before any
+        // connection is made.
+        let state = Arc::new(
+            ProxyState::new(Arc::new(engine_with("audit", &[])), 1024).with_credentials(
+                credential_rules(&["api.example.com", "api.example.com:8080"]),
+            ),
+        );
+        let resp = handle_request(
+            state.clone(),
+            post_with_auth(
+                "api.example.com:9090",
+                &format!("Bearer {CRED_PLACEHOLDER}"),
+            ),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            recorded(&state),
+            vec![Decision::Blocked { detection_count: 0 }],
+        );
+    }
+
+    #[tokio::test]
+    async fn duplicate_credential_header_with_placeholder_is_403() {
+        let state = Arc::new(
+            ProxyState::new(Arc::new(engine_with("audit", &[])), 1024)
+                .with_credentials(credential_rules(&["127.0.0.1"])),
+        );
+        let req = Request::builder()
+            .method("POST")
+            .uri("/v1/x")
+            .header(HOST, "127.0.0.1:1")
+            .header(AUTHORIZATION, "Bearer clean-value")
+            .header(AUTHORIZATION, format!("Bearer {CRED_PLACEHOLDER}"))
+            .body(Full::new(Bytes::from_static(b"hi")))
+            .expect("request");
+        assert_eq!(
+            handle_request(state.clone(), req).await.status(),
+            StatusCode::FORBIDDEN,
+        );
+        assert_eq!(
+            recorded(&state),
+            vec![Decision::Blocked { detection_count: 0 }],
+        );
+    }
+
+    #[tokio::test]
+    async fn malformed_host_header_is_400_before_any_rule_runs() {
+        let state = state_with(engine_with("audit", &[]), 1024);
+        let resp = handle_request(state.clone(), post("user@127.0.0.1:1", b"hi".to_vec())).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            recorded(&state),
+            vec![Decision::Blocked { detection_count: 0 }],
+        );
+    }
+
+    #[tokio::test]
+    async fn duplicate_host_header_is_400_and_recorded_blocked() {
+        let state = state_with(engine_with("audit", &[]), 1024);
+        let req = Request::builder()
+            .method("POST")
+            .uri("/v1/x")
+            .header(HOST, "127.0.0.1:1")
+            .header(HOST, "evil.example:1")
+            .body(Full::new(Bytes::from_static(b"hi")))
+            .expect("request");
+        assert_eq!(
+            handle_request(state.clone(), req).await.status(),
+            StatusCode::BAD_REQUEST,
+        );
+        assert_eq!(
+            recorded(&state),
+            vec![Decision::Blocked { detection_count: 0 }],
+        );
+    }
+
+    #[tokio::test]
+    async fn missing_host_header_is_400() {
+        let state = state_with(engine_with("audit", &[]), 1024);
+        let req = Request::builder()
+            .method("POST")
+            .uri("/v1/x")
+            .body(Full::new(Bytes::from_static(b"hi")))
+            .expect("request");
+        assert_eq!(
+            handle_request(state, req).await.status(),
+            StatusCode::BAD_REQUEST,
+        );
+    }
+
+    #[tokio::test]
+    async fn absolute_form_target_is_400_and_not_forwarded() {
+        let state = state_with(engine_with("audit", &[]), 1024);
+        let req = Request::builder()
+            .method("POST")
+            .uri("http://127.0.0.1:1/v1/x")
+            .header(HOST, "127.0.0.1:1")
+            .body(Full::new(Bytes::from_static(b"hi")))
+            .expect("request");
+        let resp = handle_request(state.clone(), req).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            recorded(&state),
+            vec![Decision::Blocked { detection_count: 0 }],
+        );
+    }
+
+    #[tokio::test]
+    async fn non_registry_request_passes_supply_chain_gate() {
+        use openshell_supply_chain::{DenylistEntry, LicensePolicy, VulnThresholds};
+        let upstream = spawn_echo_upstream().await;
+        let policy = SupplyChainPolicy {
+            enforcement: "enforce".to_string(),
+            vulnerability_thresholds: VulnThresholds::default(),
+            license_policy: LicensePolicy::default(),
+            denylist: vec![DenylistEntry {
+                package: "left-pad".to_string(),
+                ecosystem: "npm".to_string(),
+                reason: "incident".to_string(),
+            }],
+            version_pinning: Vec::new(),
+            osv_cache_ttl_hours: 1,
+        };
+        let state = Arc::new(
+            ProxyState::new(Arc::new(engine_with("audit", &[])), 1024)
+                .with_supply_chain(&policy)
+                .expect("gate"),
+        );
+        let req = post(&upstream.to_string(), b"hi".to_vec());
+        assert_eq!(
+            handle_request(state.clone(), req).await.status(),
+            StatusCode::OK
+        );
+        assert!(
+            recorded_lines(&state)
+                .iter()
+                .all(|l| !l.contains("supply_chain_decision")),
+            "non-registry request must not produce a supply-chain line",
+        );
+    }
+
+    fn enforce_policy(denylist_package: &str) -> SupplyChainPolicy {
+        use openshell_supply_chain::{DenylistEntry, LicensePolicy, VulnThresholds};
+        SupplyChainPolicy {
+            enforcement: "enforce".to_string(),
+            vulnerability_thresholds: VulnThresholds::default(),
+            license_policy: LicensePolicy::default(),
+            denylist: vec![DenylistEntry {
+                package: denylist_package.to_string(),
+                ecosystem: "npm".to_string(),
+                reason: "incident".to_string(),
+            }],
+            version_pinning: Vec::new(),
+            osv_cache_ttl_hours: 1,
+        }
+    }
+
+    #[tokio::test]
+    async fn denylisted_registry_request_is_403_and_audited_in_enforce_mode() {
+        let state = Arc::new(
+            ProxyState::new(Arc::new(engine_with("audit", &[])), 1024)
+                .with_supply_chain(&enforce_policy("left-pad"))
+                .expect("gate"),
+        );
+        let req = Request::builder()
+            .method("GET")
+            .uri("/left-pad/-/left-pad-1.3.0.tgz")
+            .header(HOST, "registry.npmjs.org")
+            .body(Full::new(Bytes::new()))
+            .expect("request");
+        let resp = handle_request(state.clone(), req).await;
+
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        let body = resp.collect().await.expect("body").to_bytes();
+        let v: serde_json::Value = serde_json::from_slice(&body).expect("json");
+        assert_eq!(v["error"]["code"], "supply_chain_blocked");
+        let lines = recorded_lines(&state);
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("\"kind\":\"supply_chain_decision\"")
+                    && l.contains("\"decision\":\"blocked\"")
+                    && l.contains("\"package\":\"left-pad\"")),
+            "no denied supply-chain line: {lines:?}",
+        );
+    }
+
+    #[tokio::test]
+    async fn unrecognized_path_on_registry_host_is_403_in_enforce_mode() {
+        let state = Arc::new(
+            ProxyState::new(Arc::new(engine_with("audit", &[])), 1024)
+                .with_supply_chain(&enforce_policy("left-pad"))
+                .expect("gate"),
+        );
+        let req = Request::builder()
+            .method("GET")
+            .uri("/simple/requests/")
+            .header(HOST, "pypi.org")
+            .body(Full::new(Bytes::new()))
+            .expect("request");
+        let resp = handle_request(state.clone(), req).await;
+
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        let body = resp.collect().await.expect("body").to_bytes();
+        let v: serde_json::Value = serde_json::from_slice(&body).expect("json");
+        assert_eq!(v["error"]["code"], "supply_chain_blocked");
+        assert_eq!(v["error"]["reason"], "unrecognized_registry_path");
+        assert!(
+            recorded_lines(&state)
+                .iter()
+                .any(|l| l.contains("\"decision\":\"blocked\"")
+                    && l.contains("\"ecosystem\":\"PyPI\"")),
+            "no blocked PyPI line recorded",
+        );
+    }
+
+    #[tokio::test]
+    async fn traversal_on_registry_path_is_403_in_enforce_mode() {
+        let state = Arc::new(
+            ProxyState::new(Arc::new(engine_with("audit", &[])), 1024)
+                .with_supply_chain(&enforce_policy("left-pad"))
+                .expect("gate"),
+        );
+        let req = Request::builder()
+            .method("GET")
+            .uri("/left-pad/../other/-/other-1.0.0.tgz")
+            .header(HOST, "registry.npmjs.org")
+            .body(Full::new(Bytes::new()))
+            .expect("request");
+        assert_eq!(
+            handle_request(state, req).await.status(),
+            StatusCode::FORBIDDEN,
+        );
+    }
+
+    #[tokio::test]
+    async fn query_string_is_not_part_of_the_supply_chain_path() {
+        // A query that contains traversal text must not change the path
+        // check. The denylist match alone decides this request.
+        let state = Arc::new(
+            ProxyState::new(Arc::new(engine_with("audit", &[])), 1024)
+                .with_supply_chain(&enforce_policy("left-pad"))
+                .expect("gate"),
+        );
+        let req = Request::builder()
+            .method("GET")
+            .uri("/left-pad/-/left-pad-1.3.0.tgz?next=../%2e%2e//x")
+            .header(HOST, "registry.npmjs.org")
+            .body(Full::new(Bytes::new()))
+            .expect("request");
+        assert_eq!(
+            handle_request(state.clone(), req).await.status(),
+            StatusCode::FORBIDDEN,
+        );
+        let lines = recorded_lines(&state);
+        assert!(
+            lines.iter().any(|l| l.contains("denylisted")),
+            "expected the denylist reason, got {lines:?}",
+        );
+        assert!(
+            lines.iter().all(|l| !l.contains("unsafe_registry_path")),
+            "query text reached the path check: {lines:?}",
+        );
+    }
+
+    #[tokio::test]
+    async fn audit_lines_never_carry_the_query_string() {
+        const QUERY_TOKEN: &str = "QQQ-QUERY-TOKEN-7c2b";
+        let state = Arc::new(
+            ProxyState::new(Arc::new(engine_with("block", &[])), 1024)
+                .with_supply_chain(&enforce_policy("left-pad"))
+                .expect("gate"),
+        );
+
+        // Supply-chain denial: the audit line names the path only.
+        let req = Request::builder()
+            .method("GET")
+            .uri(format!("/left-pad/-/left-pad-1.3.0.tgz?sig={QUERY_TOKEN}"))
+            .header(HOST, "registry.npmjs.org")
+            .body(Full::new(Bytes::new()))
+            .expect("request");
+        assert_eq!(
+            handle_request(state.clone(), req).await.status(),
+            StatusCode::FORBIDDEN,
+        );
+
+        // PII block: the privacy decision line names the path only.
+        let req = Request::builder()
+            .method("POST")
+            .uri(format!("/v1/x?sig={QUERY_TOKEN}"))
+            .header(HOST, "127.0.0.1:1")
+            .body(Full::new(Bytes::from_static(b"my ssn is 123-45-6789")))
+            .expect("request");
+        assert_eq!(
+            handle_request(state.clone(), req).await.status(),
+            StatusCode::FORBIDDEN,
+        );
+
+        let lines = recorded_lines(&state);
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("\"path\":\"/left-pad/-/left-pad-1.3.0.tgz\"")),
+            "supply-chain line missing: {lines:?}",
+        );
+        assert!(
+            lines.iter().any(|l| l.contains("\"path\":\"/v1/x\"")),
+            "privacy line missing: {lines:?}",
+        );
+        for line in &lines {
+            assert!(
+                !line.contains(QUERY_TOKEN),
+                "query leaked into audit: {line}"
+            );
+        }
+    }
+
+    #[test]
+    fn strip_hop_by_hop_drops_framing_and_listed_headers() {
+        let mut h = hyper::HeaderMap::new();
+        h.insert(CONNECTION, HeaderValue::from_static("x-private, close"));
+        h.insert("keep-alive", HeaderValue::from_static("timeout=5"));
+        h.insert(TE, HeaderValue::from_static("trailers"));
+        h.insert(TRAILER, HeaderValue::from_static("x-end"));
+        h.insert(TRANSFER_ENCODING, HeaderValue::from_static("chunked"));
+        h.insert(UPGRADE, HeaderValue::from_static("websocket"));
+        h.insert(PROXY_AUTHORIZATION, HeaderValue::from_static("p"));
+        h.insert(PROXY_AUTHENTICATE, HeaderValue::from_static("q"));
+        h.insert(CONTENT_LENGTH, HeaderValue::from_static("5"));
+        h.insert("x-private", HeaderValue::from_static("1"));
+        h.insert(AUTHORIZATION, HeaderValue::from_static("Bearer a"));
+        h.insert(CONTENT_TYPE, HeaderValue::from_static("text/plain"));
+
+        strip_hop_by_hop(&mut h);
+
+        let mut kept: Vec<&str> = h.keys().map(HeaderName::as_str).collect();
+        kept.sort_unstable();
+        assert_eq!(kept, vec!["authorization", "content-type"]);
+    }
+
+    #[tokio::test]
+    async fn upstream_body_over_cap_becomes_502() {
+        let resp = Response::new(Full::new(Bytes::from(vec![b'a'; 33])));
+        let out = relay_response(resp, 32).await;
+        assert_eq!(out.status(), StatusCode::BAD_GATEWAY);
+    }
+
+    #[tokio::test]
+    async fn upstream_body_read_error_becomes_502() {
+        let resp = Response::new(FailingBody);
+        let out = relay_response(resp, 1024).await;
+        assert_eq!(out.status(), StatusCode::BAD_GATEWAY);
+    }
+
+    #[tokio::test]
+    async fn upstream_body_within_cap_is_relayed_with_one_framing_source() {
+        let mut resp = Response::new(Full::new(Bytes::from_static(b"hi")));
+        resp.headers_mut()
+            .insert(CONTENT_LENGTH, HeaderValue::from_static("99"));
+        resp.headers_mut()
+            .insert(CONNECTION, HeaderValue::from_static("close"));
+        resp.headers_mut()
+            .insert(CONTENT_TYPE, HeaderValue::from_static("text/plain"));
+        let out = relay_response(resp, 1024).await;
+
+        assert_eq!(out.status(), StatusCode::OK);
+        assert!(out.headers().get(CONTENT_LENGTH).is_none());
+        assert!(out.headers().get(CONNECTION).is_none());
+        assert_eq!(out.headers().get(CONTENT_TYPE).expect("type"), "text/plain");
+        let body = out.collect().await.expect("body").to_bytes();
+        assert_eq!(&body[..], b"hi");
+    }
+
+    #[test]
+    fn credential_decision_line_pins_shape_without_values() {
+        let line = credential_decision_line("api.example.com", "/v1/x", "POST", &["openai"], 7)
+            .expect("serialize");
+        let v: serde_json::Value = serde_json::from_str(&line).expect("parse");
+        assert_eq!(v["kind"], "credential_decision");
+        assert_eq!(v["decision"], "allowed");
+        assert_eq!(v["rules"][0], "openai");
+        assert_eq!(v["host"], "api.example.com");
+    }
+
+    #[test]
+    fn supply_chain_decision_line_pins_shape() {
+        let d = RegistryDecision {
+            ecosystem: "npm".to_string(),
+            package: "left-pad".to_string(),
+            version: "1.3.0".to_string(),
+            outcome: RegistryOutcome::Audited,
+            reason: Some("denylisted: incident".to_string()),
+        };
+        let line = supply_chain_decision_line("registry.npmjs.org", "/p", "GET", &d, 9)
+            .expect("serialize");
+        let v: serde_json::Value = serde_json::from_str(&line).expect("parse");
+        assert_eq!(v["kind"], "supply_chain_decision");
+        assert_eq!(v["decision"], "audited");
+        assert_eq!(v["ecosystem"], "npm");
+        assert_eq!(v["package"], "left-pad");
+        assert_eq!(v["version"], "1.3.0");
+    }
+
+    #[test]
+    fn new_audit_lines_use_only_the_relay_decision_vocabulary() {
+        // The supervisor relay maps exactly these four strings onto audit
+        // event types and skips any other value.
+        const RELAY_DECISIONS: [&str; 4] = ["allowed", "audited", "redacted", "blocked"];
+        let cred = credential_decision_line("h", "/p", "GET", &["r"], 1).expect("serialize");
+        let cred: serde_json::Value = serde_json::from_str(&cred).expect("parse");
+        assert!(RELAY_DECISIONS.contains(&cred["decision"].as_str().unwrap_or_default()));
+
+        for outcome in [
+            RegistryOutcome::Allowed,
+            RegistryOutcome::Audited,
+            RegistryOutcome::Denied,
+        ] {
+            let d = RegistryDecision {
+                ecosystem: "npm".to_string(),
+                package: "p".to_string(),
+                version: String::new(),
+                outcome,
+                reason: None,
+            };
+            let line = supply_chain_decision_line("h", "/p", "GET", &d, 1).expect("serialize");
+            let v: serde_json::Value = serde_json::from_str(&line).expect("parse");
+            assert!(
+                RELAY_DECISIONS.contains(&v["decision"].as_str().unwrap_or_default()),
+                "decision {} is not relay vocabulary",
+                v["decision"],
+            );
         }
     }
 }

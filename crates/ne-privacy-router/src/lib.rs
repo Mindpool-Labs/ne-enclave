@@ -30,8 +30,11 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used, clippy::panic))]
 
+pub mod credentials;
+pub mod host;
 pub mod policy_loader;
 pub mod proxy;
+pub mod supply_chain;
 
 pub use openshell_pii::{
     CustomPattern, EntityType, PiiAction, PiiApplyResult, PiiDetection, PiiEngine, PiiPolicy,
@@ -69,12 +72,18 @@ pub struct RouterConfig {
 /// belongs, while allowing integration tests and future callers to
 /// substitute their own subscriber.
 pub async fn run(cfg: RouterConfig) -> anyhow::Result<()> {
-    let policy = policy_loader::load_from_path(&cfg.policy)
+    let loaded = policy_loader::load_policy_from_path(&cfg.policy)
         .with_context(|| format!("load privacy policy from {}", cfg.policy.display()))?;
-    let engine = Arc::new(PiiEngine::new(&policy));
-    let state = Arc::new(
-        proxy::ProxyState::new(engine, cfg.max_body_bytes).with_audit_stdout(cfg.emit_audit_stdout),
-    );
+    let engine = Arc::new(PiiEngine::new(&loaded.pii));
+    let mut proxy_state = proxy::ProxyState::new(engine, cfg.max_body_bytes)
+        .with_audit_stdout(cfg.emit_audit_stdout)
+        .with_credentials(loaded.credentials);
+    if let Some(sc) = &loaded.supply_chain {
+        proxy_state = proxy_state
+            .with_supply_chain(sc)
+            .context("supply_chain section")?;
+    }
+    let state = Arc::new(proxy_state);
     let listener = tokio::net::TcpListener::bind(cfg.listen)
         .await
         .with_context(|| format!("binding privacy-router listener on {}", cfg.listen))?;

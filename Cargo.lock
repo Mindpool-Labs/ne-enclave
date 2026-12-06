@@ -2053,6 +2053,8 @@ dependencies = [
  "hyper",
  "hyper-util",
  "openshell-pii",
+ "openshell-supply-chain",
+ "serde",
  "serde_json",
  "serde_yaml",
  "thiserror 1.0.69",
@@ -2124,6 +2126,7 @@ dependencies = [
  "ne-seal",
  "ne-supervisor",
  "nix 0.29.0",
+ "pkcs1 0.8.0-rc.4",
  "pkcs8 0.11.0-rc.11",
  "rand 0.8.8",
  "russh",
@@ -2264,6 +2267,19 @@ dependencies = [
  "regex",
  "serde",
  "sha2 0.10.9",
+ "tracing",
+]
+
+[[package]]
+name = "openshell-supply-chain"
+version = "0.0.0"
+source = "git+https://github.com/Mindpool-Labs/OpenShell.git?rev=70328542941838612a75b62c3cc365e01594c0c3#70328542941838612a75b62c3cc365e01594c0c3"
+dependencies = [
+ "reqwest",
+ "semver",
+ "serde",
+ "serde_json",
+ "tokio",
  "tracing",
 ]
 

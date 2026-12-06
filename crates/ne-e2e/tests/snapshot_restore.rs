@@ -254,16 +254,16 @@ async fn snapshot_restore_roundtrip() {
     terminate(inst_b, Duration::from_secs(5)).await.ok();
 }
 
-/// Documents the confirmed Firecracker limitation: after an
-/// in-place pause→resume, host→guest vsock is dead (FC stops servicing
-/// CONNECTs), so the guest is unreachable. The public Pause/Resume API is
-/// deferred for this reason; snapshot/restore (fresh process) is the
-/// supported path. This test is a SENTINEL: if a future Firecracker fixes
-/// in-place resume, the command will succeed and this test will fail,
-/// prompting us to re-enable the public API.
+/// Regression guard for in-place pause→resume over vsock. The release notes
+/// of Firecracker v1.16.2 (PR #6100) list a fix for the TRANSPORT_RESET RX
+/// gate that suppressed host→guest delivery after a bare `PATCH /vm`
+/// Paused→Resumed. This test checks that the guest answers after an
+/// in-place resume on the pinned Firecracker binary (v1.18.0). The
+/// supervisor's public Pause/Resume API remains deferred; that is a product
+/// decision and this test does not change it.
 #[tokio::test]
 #[ignore]
-async fn in_place_resume_breaks_vsock_known_limitation() {
+async fn in_place_resume_keeps_vsock_reachable() {
     if !ne_e2e::host_can_launch_firecracker() {
         eprintln!("skip: /dev/kvm missing — run on a KVM host");
         return;
@@ -311,27 +311,23 @@ async fn in_place_resume_breaks_vsock_known_limitation() {
     pause(&inst).await.expect("pause");
     resume(&inst).await.expect("resume");
 
-    // KNOWN LIMITATION: after in-place resume the guest is NOT reachable over
-    // vsock. A single short-timeout probe must FAIL (no successful command).
-    // We give it a small grace + a couple attempts so this isn't flaky on a
-    // transient, but it must not succeed.
-    let mut reachable = false;
-    for _ in 0..3 {
-        if run_command_via_vsock(&vsock, PORT, "/bin/echo", &["x".to_string()], 2_000)
-            .await
-            .is_ok()
-        {
-            reachable = true;
-            break;
+    // After in-place resume the guest must answer over vsock. wait_for_guest
+    // retries for up to 10 s, which absorbs the resume settle time.
+    wait_for_guest(&vsock).await;
+    let resp = run_command_via_vsock(&vsock, PORT, "/bin/echo", &["x".to_string()], 5_000)
+        .await
+        .expect("guest command after in-place resume");
+    match resp {
+        ne_protocol::guest::GuestResponse::CommandCompleted(c) => {
+            assert_eq!(c.exit_code, 0, "echo after in-place resume exited non-zero");
+            assert!(
+                c.stdout.contains('x'),
+                "expected echo output after in-place resume, got {:?}",
+                c.stdout,
+            );
         }
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        other => panic!("expected CommandCompleted after in-place resume, got {other:?}"),
     }
-    assert!(
-        !reachable,
-        "UNEXPECTED: in-place resume made the guest reachable over vsock — \
-         Firecracker may have fixed the limitation; re-enable the public \
-         Pause/Resume API and restore a positive pause_resume_e2e test."
-    );
 
     terminate(inst, Duration::from_secs(5)).await.ok();
 }

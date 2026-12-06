@@ -39,7 +39,7 @@ This product includes software developed by third parties:
   https://github.com/firecracker-microvm/firecracker
   The microVM and jailer substrate that provides per-workspace kernel
   isolation on the standard tier. Consumed as an upstream prebuilt
-  binary (v1.16.0); this project does not modify Firecracker source.
+  binary (v1.18.0); this project does not modify Firecracker source.
 
 A full dependency manifest with license texts is generated at build time
 via `cargo metadata` and the `cargo deny` license check (see

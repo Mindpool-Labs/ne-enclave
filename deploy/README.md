@@ -343,6 +343,6 @@ sudo /opt/ne-enclave/bin/nee uninstall --purge
 Firecracker needs `/dev/kvm`, which macOS and most non-nested virtualization
 guests cannot provide. Provision any KVM-capable Ubuntu 24.04 / x86_64 host
 (bare metal, a VM with nested virtualization, or a cloud VM such as Azure
-Dv4+/Ev4+). Install Firecracker v1.16.0 + jailer to `/opt/ne-enclave/bin/`
+Dv4+/Ev4+). Install Firecracker v1.18.0 + jailer to `/opt/ne-enclave/bin/`
 (see the Requirements section above), then run the same `install.sh` / `nee`
 flow.
