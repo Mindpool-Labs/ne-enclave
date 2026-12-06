@@ -363,6 +363,7 @@ jobs:
     name: signed candidate — Azure confidential DCasv5
     runs-on: ubuntu-24.04
     needs: [public-boundary, candidate]
+    if: vars.ENABLE_AZURE_CONFIDENTIAL_GATE == 'true'
     permissions:
       actions: read
       contents: read
@@ -601,6 +602,7 @@ jobs:
     name: GitHub Release
     runs-on: ubuntu-24.04
     needs: [public-boundary, candidate, version-check, standard-artifact-gate, azure-confidential-artifact-gate]
+    if: ${{ always() && needs.public-boundary.result == 'success' && needs.candidate.result == 'success' && needs.version-check.result == 'success' && needs.standard-artifact-gate.result == 'success' && (needs.azure-confidential-artifact-gate.result == 'success' || needs.azure-confidential-artifact-gate.result == 'skipped') }}
     permissions:
       actions: read
       contents: write
@@ -625,7 +627,7 @@ jobs:
     name: npm publish
     runs-on: ubuntu-24.04
     needs: [public-boundary, candidate, version-check, standard-artifact-gate, azure-confidential-artifact-gate]
-    if: vars.ENABLE_SDK_PUBLISH == 'true'
+    if: ${{ always() && vars.ENABLE_SDK_PUBLISH == 'true' && needs.public-boundary.result == 'success' && needs.candidate.result == 'success' && needs.version-check.result == 'success' && needs.standard-artifact-gate.result == 'success' && (needs.azure-confidential-artifact-gate.result == 'success' || needs.azure-confidential-artifact-gate.result == 'skipped') }}
     permissions:
       actions: read
       contents: read
@@ -652,7 +654,7 @@ jobs:
     name: PyPI publish
     runs-on: ubuntu-24.04
     needs: [public-boundary, candidate, version-check, standard-artifact-gate, azure-confidential-artifact-gate]
-    if: vars.ENABLE_SDK_PUBLISH == 'true'
+    if: ${{ always() && vars.ENABLE_SDK_PUBLISH == 'true' && needs.public-boundary.result == 'success' && needs.candidate.result == 'success' && needs.version-check.result == 'success' && needs.standard-artifact-gate.result == 'success' && (needs.azure-confidential-artifact-gate.result == 'success' || needs.azure-confidential-artifact-gate.result == 'skipped') }}
     permissions:
       actions: read
       contents: read
