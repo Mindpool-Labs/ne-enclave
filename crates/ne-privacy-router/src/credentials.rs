@@ -13,7 +13,15 @@
 //! - the configured header appears more than once and one copy carries
 //!   the placeholder (smuggling defense): 403;
 //! - two rules would rewrite the same header in one request: 403;
-//! - the rewritten value is not a valid header value: 403.
+//! - the rewritten value is not a valid header value: 403;
+//! - the rewritten value exceeds [`MAX_REWRITTEN_HEADER_BYTES`]: 403;
+//! - the rule requires TLS and the request arrived over cleartext: 403.
+//!
+//! An allowlist entry is `host` or `host:port`, optionally prefixed by
+//! `http://` or `https://`. A bare entry matches port 80 on a cleartext
+//! request and port 443 on a request inside a TLS tunnel. An `https://`
+//! entry matches only inside a TLS tunnel, and an `http://` entry only on
+//! cleartext. An explicit port applies to both channels.
 //!
 //! Every rule reads the inbound headers, never the output of an earlier
 //! rule, so a secret written by one rule is never scanned by another.
@@ -30,7 +38,11 @@ use http::header::{HeaderMap, HeaderName, HeaderValue};
 use serde::Deserialize;
 use thiserror::Error;
 
-use crate::host::{self, Authority};
+use crate::host::{self, Authority, DEFAULT_PORT, TLS_DEFAULT_PORT};
+
+/// Largest rewritten header value the gate will produce, in bytes. A
+/// rewrite that would grow a header past this size is denied.
+pub const MAX_REWRITTEN_HEADER_BYTES: usize = 16 * 1024;
 
 const REDACTED: &str = "[REDACTED]";
 
@@ -48,6 +60,58 @@ const FORBIDDEN_HEADER_NAMES: &[&str] = &[
     "proxy-authorization",
     "proxy-authenticate",
 ];
+
+/// The transport a request arrived on.
+///
+/// A cleartext request is plain HTTP/1.1 on the listener. A TLS request is
+/// HTTP/1.1 inside a CONNECT tunnel whose TLS the proxy terminated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Channel {
+    /// Plain HTTP/1.1 on the listener.
+    Cleartext,
+    /// HTTP/1.1 inside a TLS tunnel that the proxy terminated.
+    Tls,
+}
+
+/// Scheme prefix written on one allowlist entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EntryScheme {
+    /// No prefix: matches either channel.
+    Any,
+    /// `http://`: matches only cleartext.
+    Http,
+    /// `https://`: matches only a TLS tunnel.
+    Https,
+}
+
+/// One validated allowlist entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AllowEntry {
+    host: String,
+    /// Explicit port, or `None` when the entry names none.
+    port: Option<u16>,
+    scheme: EntryScheme,
+}
+
+impl AllowEntry {
+    /// Return true when this entry admits `authority` on `channel`.
+    fn matches(&self, authority: &Authority, channel: Channel) -> bool {
+        if self.host != authority.host {
+            return false;
+        }
+        let scheme_ok = matches!(
+            (self.scheme, channel),
+            (EntryScheme::Any, _)
+                | (EntryScheme::Http, Channel::Cleartext)
+                | (EntryScheme::Https, Channel::Tls)
+        );
+        let effective = self.port.unwrap_or(match channel {
+            Channel::Cleartext => DEFAULT_PORT,
+            Channel::Tls => TLS_DEFAULT_PORT,
+        });
+        scheme_ok && effective == authority.port
+    }
+}
 
 /// Secret bytes held by a [`CredentialRule`]. Its `Debug` output never
 /// shows the value.
@@ -69,8 +133,10 @@ pub struct CredentialRule {
     header_name: HeaderName,
     /// Opaque token the workspace sends in place of the secret.
     placeholder: String,
-    /// Exact `(host, port)` destinations that may receive the secret.
-    allowed_hosts: Vec<Authority>,
+    /// Destinations that may receive the secret.
+    allowed: Vec<AllowEntry>,
+    /// When true, the secret is never sent over cleartext HTTP.
+    require_tls: bool,
     /// Real credential. Never logged, never serialized.
     secret_value: SecretValue,
 }
@@ -81,17 +147,28 @@ impl fmt::Debug for CredentialRule {
             .field("name", &self.name)
             .field("header_name", &self.header_name.as_str())
             .field("placeholder", &REDACTED)
-            .field("allowed_hosts", &self.allowed_hosts)
+            .field("allowed", &self.allowed)
+            .field("require_tls", &self.require_tls)
             .field("secret_value", &REDACTED)
             .finish()
     }
 }
 
 impl CredentialRule {
-    /// Return true when `authority` (already normalized) is on the allowlist.
-    /// Host and port must both match exactly.
-    fn allows(&self, authority: &Authority) -> bool {
-        self.allowed_hosts.contains(authority)
+    /// Decide whether the secret may go to `authority` over `channel`.
+    fn check_destination(
+        &self,
+        authority: &Authority,
+        channel: Channel,
+    ) -> Result<(), CredentialDenial> {
+        if self.require_tls && channel == Channel::Cleartext {
+            return Err(CredentialDenial::TlsRequired);
+        }
+        if self.allowed.iter().any(|e| e.matches(authority, channel)) {
+            Ok(())
+        } else {
+            Err(CredentialDenial::HostNotAllowed)
+        }
     }
 }
 
@@ -117,9 +194,13 @@ pub struct CredentialRuleConfig {
     pub header_name: String,
     /// Exact placeholder token the workspace sends.
     pub placeholder: String,
-    /// Destinations allowed to receive the secret, as `host` or `host:port`.
-    /// An omitted port means 80. Wildcards are rejected.
+    /// Destinations allowed to receive the secret, as `host`, `host:port`,
+    /// `http://host[:port]`, or `https://host[:port]`. A bare entry
+    /// defaults to port 80 on cleartext and 443 on TLS. Wildcards are rejected.
     pub allowed_hosts: Vec<String>,
+    /// Refuse the secret on any cleartext HTTP request. Defaults to false.
+    #[serde(default)]
+    pub require_tls: bool,
     /// Where the secret is loaded from.
     pub secret: SecretSourceConfig,
 }
@@ -131,6 +212,7 @@ impl fmt::Debug for CredentialRuleConfig {
             .field("header_name", &self.header_name)
             .field("placeholder", &REDACTED)
             .field("allowed_hosts", &self.allowed_hosts)
+            .field("require_tls", &self.require_tls)
             .field("secret", &self.secret)
             .finish()
     }
@@ -268,14 +350,15 @@ pub fn build_rules(
                 rule: rule.to_string(),
             });
         }
-        let mut allowed_hosts: Vec<Authority> = Vec::with_capacity(cfg.allowed_hosts.len());
+        let mut allowed: Vec<AllowEntry> = Vec::with_capacity(cfg.allowed_hosts.len());
         for entry in &cfg.allowed_hosts {
-            let authority =
-                host::authority(entry).map_err(|_| CredentialConfigError::InvalidAllowedHost {
+            let parsed = parse_allow_entry(entry).ok_or_else(|| {
+                CredentialConfigError::InvalidAllowedHost {
                     rule: rule.to_string(),
-                })?;
-            if !allowed_hosts.contains(&authority) {
-                allowed_hosts.push(authority);
+                }
+            })?;
+            if !allowed.contains(&parsed) {
+                allowed.push(parsed);
             }
         }
 
@@ -290,11 +373,35 @@ pub fn build_rules(
             name: cfg.name.clone(),
             header_name,
             placeholder: cfg.placeholder.clone(),
-            allowed_hosts,
+            allowed,
+            require_tls: cfg.require_tls,
             secret_value: SecretValue(secret),
         });
     }
     Ok(rules)
+}
+
+/// Parse one `allowed_hosts` entry: an optional scheme prefix, then `host`
+/// or `host:port`. Returns `None` for any malformed entry.
+fn parse_allow_entry(entry: &str) -> Option<AllowEntry> {
+    let (scheme, rest) = split_scheme(entry);
+    let (host, port) = host::split_host_port(rest).ok()?;
+    Some(AllowEntry { host, port, scheme })
+}
+
+/// Split an optional `http://` or `https://` prefix, ignoring ASCII case.
+fn split_scheme(entry: &str) -> (EntryScheme, &str) {
+    for (prefix, scheme) in [
+        ("https://", EntryScheme::Https),
+        ("http://", EntryScheme::Http),
+    ] {
+        if let Some(head) = entry.get(..prefix.len())
+            && head.eq_ignore_ascii_case(prefix)
+        {
+            return (scheme, &entry[prefix.len()..]);
+        }
+    }
+    (EntryScheme::Any, entry)
 }
 
 fn load_secret(rule: &str, source: &SecretSourceConfig) -> Result<String, CredentialConfigError> {
@@ -342,6 +449,10 @@ pub enum CredentialDenial {
     ConflictingRules,
     /// The rewritten header value could not be built.
     InvalidRewrite,
+    /// The rule requires TLS, and the request arrived over cleartext.
+    TlsRequired,
+    /// The rewritten header would exceed [`MAX_REWRITTEN_HEADER_BYTES`].
+    RewriteTooLarge,
 }
 
 impl CredentialDenial {
@@ -353,6 +464,8 @@ impl CredentialDenial {
             Self::HostNotAllowed => "host_not_allowed",
             Self::ConflictingRules => "conflicting_rules",
             Self::InvalidRewrite => "invalid_rewrite",
+            Self::TlsRequired => "tls_required",
+            Self::RewriteTooLarge => "rewrite_too_large",
         }
     }
 }
@@ -401,14 +514,20 @@ impl CredentialGate {
         self.rules.is_empty()
     }
 
-    /// Apply every rule to `headers` for a request to `authority`.
+    /// Apply every rule to `headers` for a request to `authority` that
+    /// arrived on `channel`.
     ///
     /// `authority` must come from the strict `Host:` parser. Every rule
     /// reads the headers as they arrived. The replacements are written only
     /// after all rules pass. On denial the headers are left unchanged and
     /// the caller must not forward the request.
-    pub fn apply(&self, authority: &Authority, headers: &mut HeaderMap) -> CredentialOutcome {
-        match self.plan(authority, headers) {
+    pub fn apply(
+        &self,
+        authority: &Authority,
+        channel: Channel,
+        headers: &mut HeaderMap,
+    ) -> CredentialOutcome {
+        match self.plan(authority, channel, headers) {
             Err(denied) => denied,
             Ok(plan) if plan.rules.is_empty() => CredentialOutcome::NoMatch,
             Ok(plan) => {
@@ -421,7 +540,12 @@ impl CredentialGate {
     }
 
     /// Compute the rewrites for one request without touching `inbound`.
-    fn plan(&self, authority: &Authority, inbound: &HeaderMap) -> Result<Plan, CredentialOutcome> {
+    fn plan(
+        &self,
+        authority: &Authority,
+        channel: Channel,
+        inbound: &HeaderMap,
+    ) -> Result<Plan, CredentialOutcome> {
         let mut plan = Plan {
             rules: Vec::new(),
             replacements: Vec::new(),
@@ -442,8 +566,8 @@ impl CredentialGate {
             if values.len() > 1 {
                 return Err(denied(CredentialDenial::DuplicateHeader));
             }
-            if !rule.allows(authority) {
-                return Err(denied(CredentialDenial::HostNotAllowed));
+            if let Err(reason) = rule.check_destination(authority, channel) {
+                return Err(denied(reason));
             }
             if plan
                 .replacements
@@ -455,11 +579,21 @@ impl CredentialGate {
             let Some(original) = values.first() else {
                 return Err(denied(CredentialDenial::InvalidRewrite));
             };
-            let rewritten = replace_bytes(
+            let (haystack, needle, replacement) = (
                 original.as_bytes(),
                 rule.placeholder.as_bytes(),
                 rule.secret_value.0.as_bytes(),
             );
+            let occurrences = count_occurrences(haystack, needle);
+            let Some(rewritten_len) =
+                expanded_len(haystack.len(), occurrences, needle.len(), replacement.len())
+            else {
+                return Err(denied(CredentialDenial::RewriteTooLarge));
+            };
+            if rewritten_len > MAX_REWRITTEN_HEADER_BYTES {
+                return Err(denied(CredentialDenial::RewriteTooLarge));
+            }
+            let rewritten = replace_bytes(haystack, needle, replacement);
             let Ok(mut new_value) = HeaderValue::from_bytes(&rewritten) else {
                 return Err(denied(CredentialDenial::InvalidRewrite));
             };
@@ -476,6 +610,34 @@ impl CredentialGate {
 /// Byte-substring test. `needle` must be non-empty (guaranteed at load).
 fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
     haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+/// Count the non-overlapping occurrences that [`replace_bytes`] replaces.
+fn count_occurrences(haystack: &[u8], needle: &[u8]) -> usize {
+    let mut count = 0;
+    let mut i = 0;
+    while i < haystack.len() {
+        if haystack[i..].starts_with(needle) {
+            count += 1;
+            i += needle.len();
+        } else {
+            i += 1;
+        }
+    }
+    count
+}
+
+/// Length of a haystack after `occurrences` replacements, or `None` when
+/// any step overflows. Computed before any output buffer is allocated.
+fn expanded_len(
+    haystack_len: usize,
+    occurrences: usize,
+    needle_len: usize,
+    replacement_len: usize,
+) -> Option<usize> {
+    let removed = occurrences.checked_mul(needle_len)?;
+    let added = occurrences.checked_mul(replacement_len)?;
+    haystack_len.checked_sub(removed)?.checked_add(added)
 }
 
 /// Replace every occurrence of `needle` in `haystack` with `replacement`.
@@ -512,6 +674,7 @@ mod tests {
             header_name: "Authorization".to_string(),
             placeholder: PLACEHOLDER.to_string(),
             allowed_hosts: hosts.iter().map(|h| (*h).to_string()).collect(),
+            require_tls: false,
             secret: SecretSourceConfig {
                 env: None,
                 file: Some(secret_file(SECRET)),
@@ -550,7 +713,7 @@ mod tests {
     fn allowed_host_rewrites_placeholder_to_secret() {
         let gate = gate_for(&["api.openai.com"]);
         let mut headers = bearer(&format!("Bearer {PLACEHOLDER}"));
-        let outcome = gate.apply(&auth("api.openai.com"), &mut headers);
+        let outcome = gate.apply(&auth("api.openai.com"), Channel::Cleartext, &mut headers);
 
         assert_eq!(
             outcome,
@@ -572,7 +735,7 @@ mod tests {
     fn rewritten_value_is_marked_sensitive() {
         let gate = gate_for(&["api.openai.com"]);
         let mut headers = bearer(PLACEHOLDER);
-        gate.apply(&auth("api.openai.com"), &mut headers);
+        gate.apply(&auth("api.openai.com"), Channel::Cleartext, &mut headers);
         assert!(headers.get(AUTHORIZATION).expect("header").is_sensitive());
     }
 
@@ -580,7 +743,7 @@ mod tests {
     fn disallowed_host_fails_closed_and_keeps_placeholder() {
         let gate = gate_for(&["api.openai.com"]);
         let mut headers = bearer(&format!("Bearer {PLACEHOLDER}"));
-        let outcome = gate.apply(&auth("evil.example"), &mut headers);
+        let outcome = gate.apply(&auth("evil.example"), Channel::Cleartext, &mut headers);
 
         assert_eq!(
             outcome,
@@ -605,7 +768,7 @@ mod tests {
         let gate = gate_for(&["openai.com"]);
         let mut headers = bearer(PLACEHOLDER);
         assert!(matches!(
-            gate.apply(&auth("api.openai.com"), &mut headers),
+            gate.apply(&auth("api.openai.com"), Channel::Cleartext, &mut headers),
             CredentialOutcome::Denied {
                 reason: CredentialDenial::HostNotAllowed,
                 ..
@@ -618,7 +781,11 @@ mod tests {
         let gate = gate_for(&["api.openai.com:443"]);
         let mut headers = bearer(PLACEHOLDER);
         assert_eq!(
-            gate.apply(&auth("api.openai.com:8443"), &mut headers),
+            gate.apply(
+                &auth("api.openai.com:8443"),
+                Channel::Cleartext,
+                &mut headers
+            ),
             CredentialOutcome::Denied {
                 rule: "openai".to_string(),
                 reason: CredentialDenial::HostNotAllowed,
@@ -636,14 +803,22 @@ mod tests {
         let gate = gate_for(&["api.example.com", "api.example.com:8080"]);
         let mut headers = bearer(PLACEHOLDER);
         assert!(matches!(
-            gate.apply(&auth("api.example.com:9090"), &mut headers),
+            gate.apply(
+                &auth("api.example.com:9090"),
+                Channel::Cleartext,
+                &mut headers
+            ),
             CredentialOutcome::Denied {
                 reason: CredentialDenial::HostNotAllowed,
                 ..
             }
         ));
         assert!(matches!(
-            gate.apply(&auth("api.example.com:443"), &mut headers),
+            gate.apply(
+                &auth("api.example.com:443"),
+                Channel::Cleartext,
+                &mut headers
+            ),
             CredentialOutcome::Denied {
                 reason: CredentialDenial::HostNotAllowed,
                 ..
@@ -656,12 +831,20 @@ mod tests {
         let gate = gate_for(&["api.example.com"]);
         let mut headers = bearer(PLACEHOLDER);
         assert!(matches!(
-            gate.apply(&auth("api.example.com:80"), &mut headers),
+            gate.apply(
+                &auth("api.example.com:80"),
+                Channel::Cleartext,
+                &mut headers
+            ),
             CredentialOutcome::Rewritten { .. }
         ));
         let mut headers = bearer(PLACEHOLDER);
         assert!(matches!(
-            gate.apply(&auth("api.example.com:8080"), &mut headers),
+            gate.apply(
+                &auth("api.example.com:8080"),
+                Channel::Cleartext,
+                &mut headers
+            ),
             CredentialOutcome::Denied { .. }
         ));
     }
@@ -671,7 +854,11 @@ mod tests {
         let gate = gate_for(&["api.example.com:9090"]);
         let mut headers = bearer(PLACEHOLDER);
         assert!(matches!(
-            gate.apply(&auth("API.example.com:9090"), &mut headers),
+            gate.apply(
+                &auth("API.example.com:9090"),
+                Channel::Cleartext,
+                &mut headers
+            ),
             CredentialOutcome::Rewritten { .. }
         ));
     }
@@ -681,7 +868,7 @@ mod tests {
         let gate = gate_for(&["API.OpenAI.com"]);
         let mut headers = bearer(PLACEHOLDER);
         assert!(matches!(
-            gate.apply(&auth("api.openai.COM"), &mut headers),
+            gate.apply(&auth("api.openai.COM"), Channel::Cleartext, &mut headers),
             CredentialOutcome::Rewritten { .. }
         ));
     }
@@ -695,7 +882,7 @@ mod tests {
             AUTHORIZATION,
             HeaderValue::from_str(PLACEHOLDER).expect("value"),
         );
-        let outcome = gate.apply(&auth("api.openai.com"), &mut headers);
+        let outcome = gate.apply(&auth("api.openai.com"), Channel::Cleartext, &mut headers);
 
         assert_eq!(
             outcome,
@@ -714,7 +901,7 @@ mod tests {
         headers.append(AUTHORIZATION, HeaderValue::from_static("Bearer a"));
         headers.append(AUTHORIZATION, HeaderValue::from_static("Bearer b"));
         assert_eq!(
-            gate.apply(&auth("api.openai.com"), &mut headers),
+            gate.apply(&auth("api.openai.com"), Channel::Cleartext, &mut headers),
             CredentialOutcome::NoMatch
         );
     }
@@ -727,7 +914,7 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.insert("x-api-key", HeaderValue::from_str(PLACEHOLDER).expect("v"));
         assert!(matches!(
-            gate.apply(&auth("api.openai.com"), &mut headers),
+            gate.apply(&auth("api.openai.com"), Channel::Cleartext, &mut headers),
             CredentialOutcome::Rewritten { .. }
         ));
     }
@@ -737,7 +924,7 @@ mod tests {
         let gate = gate_for(&["evil.example"]);
         let mut headers = bearer("Bearer something-else");
         assert_eq!(
-            gate.apply(&auth("evil.example"), &mut headers),
+            gate.apply(&auth("evil.example"), Channel::Cleartext, &mut headers),
             CredentialOutcome::NoMatch
         );
     }
@@ -767,7 +954,7 @@ mod tests {
             HeaderValue::from_str(FIRST_PLACEHOLDER).expect("v"),
         );
         assert_eq!(
-            gate.apply(&auth("api.openai.com"), &mut headers),
+            gate.apply(&auth("api.openai.com"), Channel::Cleartext, &mut headers),
             CredentialOutcome::Rewritten {
                 rules: vec!["first".to_string()]
             },
@@ -798,7 +985,7 @@ mod tests {
         );
         let before = headers.clone();
         assert_eq!(
-            gate.apply(&auth("api.openai.com"), &mut headers),
+            gate.apply(&auth("api.openai.com"), Channel::Cleartext, &mut headers),
             CredentialOutcome::Denied {
                 rule: "b".to_string(),
                 reason: CredentialDenial::ConflictingRules,
@@ -983,10 +1170,69 @@ mod tests {
             CredentialDenial::HostNotAllowed,
             CredentialDenial::ConflictingRules,
             CredentialDenial::InvalidRewrite,
+            CredentialDenial::RewriteTooLarge,
         ] {
             assert!(!reason.reason().contains(SECRET));
             assert!(!reason.reason().contains(PLACEHOLDER));
         }
+    }
+
+    #[test]
+    fn expanded_len_matches_replace_bytes_output() {
+        let cases: [(&[u8], &[u8], &[u8]); 3] = [
+            (b"a-X-b-X", b"X", b"YY"),
+            (b"none", b"X", b"YY"),
+            (b"XXXX", b"XX", b"Z"),
+        ];
+        for (haystack, needle, replacement) in cases {
+            let occurrences = count_occurrences(haystack, needle);
+            let expected = replace_bytes(haystack, needle, replacement).len();
+            assert_eq!(
+                expanded_len(haystack.len(), occurrences, needle.len(), replacement.len()),
+                Some(expected),
+            );
+        }
+    }
+
+    #[test]
+    fn expanded_len_reports_overflow_instead_of_wrapping() {
+        assert_eq!(expanded_len(10, 2, 1, usize::MAX), None);
+        assert_eq!(expanded_len(10, usize::MAX, 1, 1), None);
+        assert_eq!(
+            expanded_len(1, 2, 1, 1),
+            None,
+            "removing more bytes than exist"
+        );
+    }
+
+    #[test]
+    fn rewrite_that_exceeds_the_header_cap_is_denied_and_headers_unchanged() {
+        let gate = gate_for(&["api.openai.com"]);
+        let repeated = PLACEHOLDER.repeat(1000);
+        let mut headers = bearer(&repeated);
+        let before = headers.clone();
+        let outcome = gate.apply(&auth("api.openai.com"), Channel::Cleartext, &mut headers);
+
+        assert_eq!(
+            outcome,
+            CredentialOutcome::Denied {
+                rule: "openai".to_string(),
+                reason: CredentialDenial::RewriteTooLarge,
+            },
+        );
+        assert_eq!(headers, before, "a denied rewrite leaves headers untouched");
+    }
+
+    #[test]
+    fn rewrite_at_the_header_cap_is_allowed() {
+        let gate = gate_for(&["api.openai.com"]);
+        let placeholders = MAX_REWRITTEN_HEADER_BYTES / SECRET.len();
+        let token = PLACEHOLDER.repeat(placeholders);
+        let mut headers = bearer(&token);
+        let outcome = gate.apply(&auth("api.openai.com"), Channel::Cleartext, &mut headers);
+        assert!(matches!(outcome, CredentialOutcome::Rewritten { .. }));
+        let written = headers.get(AUTHORIZATION).expect("header").as_bytes();
+        assert!(written.len() <= MAX_REWRITTEN_HEADER_BYTES);
     }
 
     #[test]
@@ -996,5 +1242,164 @@ mod tests {
             b"a-YY-b-YY".to_vec()
         );
         assert_eq!(replace_bytes(b"none", b"X", b"YY"), b"none".to_vec());
+    }
+
+    fn gate_with_entries(entries: &[&str], require_tls: bool) -> CredentialGate {
+        let mut cfg = config("openai", entries);
+        cfg.require_tls = require_tls;
+        CredentialGate::new(build_rules(&[cfg]).expect("rule"))
+    }
+
+    fn is_rewritten(outcome: &CredentialOutcome) -> bool {
+        matches!(outcome, CredentialOutcome::Rewritten { .. })
+    }
+
+    #[test]
+    fn bare_entry_defaults_to_port_80_cleartext_and_443_tls() {
+        let gate = gate_with_entries(&["api.openai.com"], false);
+        let mut h = bearer(PLACEHOLDER);
+        assert!(is_rewritten(&gate.apply(
+            &auth("api.openai.com:80"),
+            Channel::Cleartext,
+            &mut h
+        )));
+        let mut h = bearer(PLACEHOLDER);
+        assert!(is_rewritten(&gate.apply(
+            &auth("api.openai.com:443"),
+            Channel::Tls,
+            &mut h
+        )));
+        let mut h = bearer(PLACEHOLDER);
+        assert!(!is_rewritten(&gate.apply(
+            &auth("api.openai.com:443"),
+            Channel::Cleartext,
+            &mut h
+        )));
+        let mut h = bearer(PLACEHOLDER);
+        assert!(!is_rewritten(&gate.apply(
+            &auth("api.openai.com:80"),
+            Channel::Tls,
+            &mut h
+        )));
+    }
+
+    #[test]
+    fn https_entry_matches_only_tls_on_port_443() {
+        let gate = gate_with_entries(&["https://api.openai.com"], false);
+        let mut h = bearer(PLACEHOLDER);
+        assert!(is_rewritten(&gate.apply(
+            &auth("api.openai.com:443"),
+            Channel::Tls,
+            &mut h
+        )));
+        let mut h = bearer(PLACEHOLDER);
+        assert!(!is_rewritten(&gate.apply(
+            &auth("api.openai.com:80"),
+            Channel::Cleartext,
+            &mut h
+        )));
+        let mut h = bearer(PLACEHOLDER);
+        assert!(!is_rewritten(&gate.apply(
+            &auth("api.openai.com:443"),
+            Channel::Cleartext,
+            &mut h
+        )));
+    }
+
+    #[test]
+    fn http_entry_matches_only_cleartext_on_port_80() {
+        let gate = gate_with_entries(&["HTTP://api.openai.com"], false);
+        let mut h = bearer(PLACEHOLDER);
+        assert!(is_rewritten(&gate.apply(
+            &auth("api.openai.com:80"),
+            Channel::Cleartext,
+            &mut h
+        )));
+        let mut h = bearer(PLACEHOLDER);
+        assert!(!is_rewritten(&gate.apply(
+            &auth("api.openai.com:443"),
+            Channel::Tls,
+            &mut h
+        )));
+    }
+
+    #[test]
+    fn explicit_port_applies_to_both_channels() {
+        let gate = gate_with_entries(&["api.openai.com:8443"], false);
+        let mut h = bearer(PLACEHOLDER);
+        assert!(is_rewritten(&gate.apply(
+            &auth("api.openai.com:8443"),
+            Channel::Tls,
+            &mut h
+        )));
+        let mut h = bearer(PLACEHOLDER);
+        assert!(is_rewritten(&gate.apply(
+            &auth("api.openai.com:8443"),
+            Channel::Cleartext,
+            &mut h
+        )));
+    }
+
+    #[test]
+    fn require_tls_refuses_cleartext_and_keeps_placeholder() {
+        let gate = gate_with_entries(&["api.openai.com"], true);
+        let mut h = bearer(PLACEHOLDER);
+        let outcome = gate.apply(&auth("api.openai.com:80"), Channel::Cleartext, &mut h);
+        assert_eq!(
+            outcome,
+            CredentialOutcome::Denied {
+                rule: "openai".to_string(),
+                reason: CredentialDenial::TlsRequired,
+            }
+        );
+        assert_eq!(h.get(AUTHORIZATION).expect("header"), PLACEHOLDER);
+    }
+
+    #[test]
+    fn require_tls_allows_tls_channel_on_allowed_destination() {
+        let gate = gate_with_entries(&["api.openai.com"], true);
+        let mut h = bearer(PLACEHOLDER);
+        assert!(is_rewritten(&gate.apply(
+            &auth("api.openai.com:443"),
+            Channel::Tls,
+            &mut h
+        )));
+    }
+
+    #[test]
+    fn https_entry_on_cleartext_fails_closed_as_host_not_allowed() {
+        let gate = gate_with_entries(&["https://api.openai.com"], false);
+        let mut h = bearer(PLACEHOLDER);
+        assert_eq!(
+            gate.apply(&auth("api.openai.com:80"), Channel::Cleartext, &mut h),
+            CredentialOutcome::Denied {
+                rule: "openai".to_string(),
+                reason: CredentialDenial::HostNotAllowed,
+            }
+        );
+    }
+
+    #[test]
+    fn scheme_prefixed_entries_reject_paths_and_bad_ports() {
+        for bad in [
+            "https://api.openai.com/v1",
+            "https://",
+            "https://api.openai.com:0",
+            "ftp://api.openai.com",
+            "https://*.openai.com",
+        ] {
+            let err = build_rules(&[config("openai", &[bad])]).unwrap_err();
+            assert!(
+                matches!(err, CredentialConfigError::InvalidAllowedHost { .. }),
+                "{bad} should be rejected, got {err:?}",
+            );
+        }
+    }
+
+    #[test]
+    fn require_tls_defaults_to_false_in_yaml_shape() {
+        let yaml = "name: x\nheader_name: Authorization\nplaceholder: ne-p\nallowed_hosts: [a.test]\nsecret:\n  env: X\n";
+        let cfg: CredentialRuleConfig = serde_yaml::from_str(yaml).expect("parse");
+        assert!(!cfg.require_tls);
     }
 }

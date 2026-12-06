@@ -2051,16 +2051,22 @@ dependencies = [
  "http",
  "http-body-util",
  "hyper",
+ "hyper-rustls",
  "hyper-util",
  "openshell-pii",
  "openshell-supply-chain",
+ "rcgen",
+ "rustls",
  "serde",
  "serde_json",
  "serde_yaml",
  "thiserror 1.0.69",
+ "time",
  "tokio",
+ "tokio-rustls",
  "tracing",
  "tracing-subscriber",
+ "webpki-roots 1.0.12",
 ]
 
 [[package]]

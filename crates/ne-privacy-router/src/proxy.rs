@@ -15,6 +15,14 @@
 //! application-level URI, so `Host:` still names the workspace's
 //! intended endpoint. Only origin-form request targets are accepted.
 //!
+//! A `CONNECT` request opens a TLS tunnel. The proxy answers 200, then
+//! terminates TLS with a leaf certificate from the per-workspace
+//! [`EphemeralCa`]. Requests inside the tunnel take the same inspection
+//! path as cleartext requests. Each inner `Host:` header must name the
+//! tunnel's own `(host, port)`, or the request gets 421. Without TLS
+//! interception configured, every `CONNECT` is refused with 405. The proxy
+//! never forwards bytes it has not inspected.
+//!
 //! Audit lines and log fields carry the URI path, never the query string,
 //! because a query can hold signed URLs or tokens. The upstream request
 //! keeps the query so the upstream sees the same target the client sent.
@@ -30,31 +38,37 @@
 use std::convert::Infallible;
 use std::io::Write;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
+use http::Uri;
 use http::header::{
     CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, HOST, HeaderName, PROXY_AUTHENTICATE,
     PROXY_AUTHORIZATION, TE, TRAILER, TRANSFER_ENCODING, UPGRADE,
 };
 use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
-use hyper::body::Body;
+use hyper::body::{Body, Incoming};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
+use hyper::upgrade::OnUpgrade;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::client::legacy::Client;
-use hyper_util::client::legacy::connect::HttpConnector;
+use hyper_util::client::legacy::connect::{Connect, HttpConnector};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use openshell_supply_chain::SupplyChainPolicy;
+use rustls::RootCertStore;
 use thiserror::Error;
 use tokio::net::TcpListener;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio_rustls::TlsAcceptor;
 use tracing::{debug, info, warn};
 
-use crate::credentials::{CredentialGate, CredentialOutcome, CredentialRule};
+use crate::credentials::{Channel, CredentialGate, CredentialOutcome, CredentialRule};
 use crate::host::{self, Authority};
 use crate::supply_chain::{
     RegistryDecision, RegistryOutcome, SupplyChainConfigError, SupplyChainGate,
 };
+use crate::tls::{self, EphemeralCa, HttpsClient, TlsError};
 use crate::{PiiApplyResult, PiiEngine};
 
 /// Default hard cap on body buffering. The effective cap for a request
@@ -64,10 +78,29 @@ use crate::{PiiApplyResult, PiiEngine};
 /// scan it.
 pub const DEFAULT_MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
 
+/// Maximum number of client connections served at once. A connection holds
+/// its slot until it closes, and a CONNECT tunnel keeps its slot for its
+/// whole lifetime.
+pub const MAX_CONCURRENT_CONNECTIONS: usize = 256;
+
 /// Reason text for a `Host:` header that is missing, repeated, or malformed.
 const HOST_REJECTED: &str = "invalid Host header";
 /// Reason text for a request target that carries its own authority.
 const ABSOLUTE_FORM_REJECTED: &str = "absolute-form request target is not accepted";
+/// Reason text for a request target that is not origin-form (`/...`).
+const ORIGIN_FORM_REJECTED: &str = "request target must be origin-form";
+/// Reason text for a TRACE request, refused on every transport.
+const TRACE_REJECTED: &str = "method not allowed";
+/// Pause after a descriptor-exhaustion accept failure, so the loop does not spin.
+const ACCEPT_BACKOFF: Duration = Duration::from_millis(50);
+/// Budget for the 200 response to finish and the connection to upgrade.
+const UPGRADE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Budget for reading one inbound request body.
+const INBOUND_BODY_TIMEOUT: Duration = Duration::from_secs(30);
+/// Budget for one upstream request and its response body.
+const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(60);
+/// Budget for one CONNECT tunnel, from upgrade to close.
+const TUNNEL_LIFETIME: Duration = Duration::from_secs(600);
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
@@ -161,6 +194,23 @@ pub fn scan_body(engine: &PiiEngine, body: &[u8]) -> ScanOutcome {
     }
 }
 
+/// Budget for the TLS handshake with the workspace inside a CONNECT tunnel.
+const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Reason text for a CONNECT target that is malformed or has no explicit port.
+const CONNECT_REJECTED: &str = "invalid CONNECT authority";
+/// Reason text for a tunnel request whose Host names another destination.
+const MISDIRECTED_REJECTED: &str = "Host header does not match the CONNECT tunnel";
+/// Method name written to audit lines for a CONNECT request.
+const CONNECT_METHOD: &str = "CONNECT";
+
+/// TLS interception material: the CA that mints leaves, and the verified
+/// client that forwards inspected requests upstream.
+struct TlsMitm {
+    ca: Arc<EphemeralCa>,
+    client: HttpsClient,
+}
+
 /// Shared state held across all request handlers driven by [`serve`].
 pub struct ProxyState {
     engine: Arc<PiiEngine>,
@@ -169,6 +219,7 @@ pub struct ProxyState {
     audit_stdout: bool,
     credentials: CredentialGate,
     supply_chain: Option<SupplyChainGate>,
+    mitm: Option<TlsMitm>,
     #[cfg(test)]
     recorded_decisions: std::sync::Mutex<Vec<Decision>>,
     #[cfg(test)]
@@ -193,6 +244,7 @@ impl ProxyState {
             audit_stdout: false,
             credentials: CredentialGate::default(),
             supply_chain: None,
+            mitm: None,
             #[cfg(test)]
             recorded_decisions: std::sync::Mutex::new(Vec::new()),
             #[cfg(test)]
@@ -230,6 +282,31 @@ impl ProxyState {
     ) -> Result<Self, SupplyChainConfigError> {
         self.supply_chain = Some(SupplyChainGate::new(policy)?);
         Ok(self)
+    }
+
+    /// Enable TLS interception for CONNECT tunnels, signed by `ca`.
+    ///
+    /// Upstream certificates are verified against the webpki roots.
+    pub fn with_tls_mitm(self, ca: Arc<EphemeralCa>) -> Result<Self, TlsError> {
+        let client = tls::build_https_client()?;
+        Ok(self.with_mitm(ca, client))
+    }
+
+    /// Enable TLS interception and verify upstream certificates against
+    /// `roots`. Loopback tests use this when the upstream has a test
+    /// certificate. Production code uses [`Self::with_tls_mitm`].
+    pub fn with_tls_mitm_and_roots(
+        self,
+        ca: Arc<EphemeralCa>,
+        roots: RootCertStore,
+    ) -> Result<Self, TlsError> {
+        let client = tls::build_https_client_with_roots(roots)?;
+        Ok(self.with_mitm(ca, client))
+    }
+
+    fn with_mitm(mut self, ca: Arc<EphemeralCa>, client: HttpsClient) -> Self {
+        self.mitm = Some(TlsMitm { ca, client });
+        self
     }
 
     /// Write one audit JSON line. The line is already built; this only
@@ -286,58 +363,150 @@ pub enum ServeError {
     Accept(#[source] std::io::Error),
 }
 
-/// Drive the proxy on a pre-bound [`TcpListener`]. Loops accepting
+/// Connection slot held for the life of one client connection. A CONNECT
+/// tunnel takes a clone, so the slot outlives the HTTP/1.1 connection that
+/// requested it.
+#[derive(Clone)]
+struct ConnectionSlot(
+    #[allow(dead_code, reason = "the permit is held only for its drop")] Arc<OwnedSemaphorePermit>,
+);
+
+/// Drive the proxy on a pre-bound [`TcpListener`], serving at most
+/// [`MAX_CONCURRENT_CONNECTIONS`] connections at once. Loops accepting
 /// connections and dispatching each to [`handle_request`].
 pub async fn serve(listener: TcpListener, state: Arc<ProxyState>) -> Result<(), ServeError> {
+    serve_with_limit(listener, state, MAX_CONCURRENT_CONNECTIONS).await
+}
+
+/// [`serve`] with an explicit connection limit.
+async fn serve_with_limit(
+    listener: TcpListener,
+    state: Arc<ProxyState>,
+    max_connections: usize,
+) -> Result<(), ServeError> {
+    let slots = Arc::new(Semaphore::new(max_connections));
     loop {
         let (stream, peer) = match listener.accept().await {
             Ok(pair) => pair,
             Err(e) if is_transient_accept_error(&e) => {
                 warn!(error = %e, "accept failed (transient); continuing");
+                if is_descriptor_exhaustion(&e) {
+                    tokio::time::sleep(ACCEPT_BACKOFF).await;
+                }
                 continue;
             }
             Err(e) => return Err(ServeError::Accept(e)),
         };
 
+        let Ok(permit) = Arc::clone(&slots).try_acquire_owned() else {
+            warn!(
+                peer = %peer,
+                limit = max_connections,
+                "connection limit reached; dropping connection"
+            );
+            drop(stream);
+            continue;
+        };
+        let permit = Arc::new(permit);
+
         let state = state.clone();
         tokio::spawn(async move {
             let io = TokioIo::new(stream);
-            let svc = service_fn(move |req| {
+            let svc = service_fn(move |mut req: Request<Incoming>| {
+                req.extensions_mut()
+                    .insert(ConnectionSlot(Arc::clone(&permit)));
                 let state = state.clone();
                 async move { Ok::<_, Infallible>(handle_request(state, req).await) }
             });
-            if let Err(e) = http1::Builder::new().serve_connection(io, svc).await {
+            if let Err(e) = http1::Builder::new()
+                .serve_connection(io, svc)
+                .with_upgrades()
+                .await
+            {
                 debug!(peer = %peer, error = %e, "connection closed with error");
             }
         });
     }
 }
 
+/// Accept errors that mean the next accept may succeed. Descriptor
+/// exhaustion is included, so FD pressure does not stop the serve loop.
 fn is_transient_accept_error(e: &std::io::Error) -> bool {
-    matches!(
-        e.kind(),
-        std::io::ErrorKind::ConnectionAborted
-            | std::io::ErrorKind::Interrupted
-            | std::io::ErrorKind::WouldBlock,
-    )
+    is_descriptor_exhaustion(e)
+        || matches!(
+            e.kind(),
+            std::io::ErrorKind::ConnectionAborted
+                | std::io::ErrorKind::ConnectionReset
+                | std::io::ErrorKind::Interrupted
+                | std::io::ErrorKind::WouldBlock,
+        )
+}
+
+/// `ENFILE` (23) and `EMFILE` (24). These carry the same values on Linux
+/// and macOS, so the check needs no `libc` dependency.
+fn is_descriptor_exhaustion(e: &std::io::Error) -> bool {
+    matches!(e.raw_os_error(), Some(23 | 24))
+}
+
+/// How a request reached the proxy, which decides how it is inspected and
+/// forwarded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Transport {
+    /// Plain HTTP/1.1 on the listener. Forwarded as `http://`.
+    Cleartext,
+    /// HTTP/1.1 inside a TLS tunnel to this CONNECT target. Forwarded as
+    /// `https://`, and every `Host:` must name this target.
+    Tunnel(Authority),
+}
+
+impl Transport {
+    fn channel(&self) -> Channel {
+        match self {
+            Self::Cleartext => Channel::Cleartext,
+            Self::Tunnel(_) => Channel::Tls,
+        }
+    }
 }
 
 /// Handle a single inbound request.
 ///
+/// A `CONNECT` request goes to the tunnel path (see the module docs). Any
+/// other request is inspected as cleartext HTTP/1.1.
+///
 /// Order of checks:
 ///
-/// 1. Require exactly one `Host:` header, parse it strictly, and reject
-///    absolute-form request targets. A failure gets 400.
-/// 2. Buffer the body up to [`ProxyState::body_limit`]. Oversize gets 413.
+/// 1. Require exactly one `Host:` header, parse it strictly, and accept only
+///    origin-form request targets (`/...`). Inside a tunnel the `Host:` must
+///    name the tunnel's `(host, port)`. A malformed value or target gets 400,
+///    and a mismatch gets 421.
+/// 2. Refuse TRACE with 405. Buffer the body up to [`ProxyState::body_limit`],
+///    within [`INBOUND_BODY_TIMEOUT`]. Oversize gets 413.
 /// 3. PII scan. A blocked body gets 403.
 /// 4. Package-registry supply-chain gate, run on the URI path only. A denied
 ///    registry request gets 403.
 /// 5. Credential rewrite. A placeholder sent to a destination outside its
-///    allowlist, or a duplicated credential header, gets 403.
+///    allowlist, a duplicated credential header, or a TLS-only rule on
+///    cleartext gets 403.
 /// 6. Forward upstream with the rewritten headers and the scanned body.
 ///
 /// A request stopped at any step is never forwarded.
 pub async fn handle_request<B>(state: Arc<ProxyState>, req: Request<B>) -> Response<Full<Bytes>>
+where
+    B: Body,
+    B::Error: Into<BoxError>,
+{
+    if req.method() == Method::CONNECT {
+        return handle_connect(state, req);
+    }
+    inspect(state, req, Transport::Cleartext).await
+}
+
+/// Inspect one request that arrived on `transport`.
+async fn inspect<B>(
+    state: Arc<ProxyState>,
+    req: Request<B>,
+    transport: Transport,
+) -> Response<Full<Bytes>>
 where
     B: Body,
     B::Error: Into<BoxError>,
@@ -354,9 +523,9 @@ where
         .unwrap_or_default();
     let mut headers = req.headers().clone();
 
-    let (host, authority) = match destination(&req) {
+    let (host, authority) = match destination(&req, &transport) {
         Ok(found) => found,
-        Err(message) => {
+        Err((status, message)) => {
             warn!(reason = message, "rejecting inbound request");
             state.record_decision(
                 &safe_audit_host(&req),
@@ -364,13 +533,30 @@ where
                 &method_str,
                 Decision::Blocked { detection_count: 0 },
             );
-            return error_response(StatusCode::BAD_REQUEST, message);
+            return error_response(status, message);
         }
     };
 
-    let body_bytes = match read_body_bounded(req.into_body(), state.body_limit()).await {
-        Ok(bytes) => bytes,
-        Err(BodyReadError::TooLarge { limit }) => {
+    if method == Method::TRACE {
+        warn!(host = %host, "TRACE refused");
+        state.record_decision(
+            &host,
+            &path,
+            &method_str,
+            Decision::Blocked { detection_count: 0 },
+        );
+        return error_response(StatusCode::METHOD_NOT_ALLOWED, TRACE_REJECTED);
+    }
+
+    let body_limit = state.body_limit();
+    let body_bytes = match tokio::time::timeout(
+        INBOUND_BODY_TIMEOUT,
+        read_body_bounded(req.into_body(), body_limit),
+    )
+    .await
+    {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(BodyReadError::TooLarge { limit })) => {
             warn!(host = %host, limit, "request body exceeds the scan limit; rejecting");
             state.record_decision(
                 &host,
@@ -380,9 +566,13 @@ where
             );
             return payload_too_large_response(limit);
         }
-        Err(BodyReadError::Read(e)) => {
+        Ok(Err(BodyReadError::Read(e))) => {
             warn!(error = %e, "failed to read inbound body");
             return error_response(StatusCode::BAD_REQUEST, "could not read body");
+        }
+        Err(_) => {
+            warn!(host = %host, "inbound body read timed out");
+            return error_response(StatusCode::REQUEST_TIMEOUT, "request body read timed out");
         }
     };
 
@@ -456,7 +646,10 @@ where
         }
     }
 
-    match state.credentials.apply(&authority, &mut headers) {
+    match state
+        .credentials
+        .apply(&authority, transport.channel(), &mut headers)
+    {
         CredentialOutcome::NoMatch => {}
         CredentialOutcome::Rewritten { rules } => {
             let names: Vec<&str> = rules.iter().map(String::as_str).collect();
@@ -486,22 +679,245 @@ where
     }
 
     state.record_decision(&host, &path, &method_str, pii_decision);
-    forward(&state, method, &host, &target, &headers, forwarded_body).await
+    forward(
+        &state,
+        &transport,
+        method,
+        &host,
+        &target,
+        &headers,
+        forwarded_body,
+    )
+    .await
+}
+
+/// True when the request target is origin-form: a path that starts with
+/// `/`. Asterisk-form (`OPTIONS *`) and any other form are not origin-form.
+fn is_origin_form(uri: &Uri) -> bool {
+    uri.path_and_query()
+        .is_some_and(|pq| pq.as_str().starts_with('/'))
 }
 
 /// Read the single `Host:` header and the request target. Returns the raw
 /// header value and its parsed `(host, port)`.
-fn destination<B>(req: &Request<B>) -> Result<(String, Authority), &'static str> {
+///
+/// On a cleartext request an omitted port means 80. Inside a tunnel it
+/// means 443, and the parsed destination must equal the tunnel target. A
+/// mismatch returns 421 Misdirected Request.
+fn destination<B>(
+    req: &Request<B>,
+    transport: &Transport,
+) -> Result<(String, Authority), (StatusCode, &'static str)> {
     let mut values = req.headers().get_all(HOST).iter();
     let (Some(first), None) = (values.next(), values.next()) else {
-        return Err(HOST_REJECTED);
+        return Err((StatusCode::BAD_REQUEST, HOST_REJECTED));
     };
     if req.uri().authority().is_some() {
-        return Err(ABSOLUTE_FORM_REJECTED);
+        return Err((StatusCode::BAD_REQUEST, ABSOLUTE_FORM_REJECTED));
     }
-    let raw = first.to_str().map_err(|_| HOST_REJECTED)?;
-    let authority = host::authority(raw).map_err(|_| HOST_REJECTED)?;
-    Ok((raw.to_string(), authority))
+    if !is_origin_form(req.uri()) {
+        return Err((StatusCode::BAD_REQUEST, ORIGIN_FORM_REJECTED));
+    }
+    let raw = first
+        .to_str()
+        .map_err(|_| (StatusCode::BAD_REQUEST, HOST_REJECTED))?;
+    match transport {
+        Transport::Cleartext => {
+            let authority =
+                host::authority(raw).map_err(|_| (StatusCode::BAD_REQUEST, HOST_REJECTED))?;
+            Ok((raw.to_string(), authority))
+        }
+        Transport::Tunnel(tunnel) => {
+            let authority = host::authority_with_default(raw, host::TLS_DEFAULT_PORT)
+                .map_err(|_| (StatusCode::BAD_REQUEST, HOST_REJECTED))?;
+            if authority != *tunnel {
+                return Err((StatusCode::MISDIRECTED_REQUEST, MISDIRECTED_REJECTED));
+            }
+            Ok((raw.to_string(), authority))
+        }
+    }
+}
+
+/// Handle a CONNECT request.
+///
+/// Without TLS interception the tunnel is refused with 405, and the refusal
+/// is audited. With interception, the proxy answers 200 and hands the
+/// connection to a task that terminates TLS for the target. The proxy
+/// never opens or relays an uninspected tunnel.
+fn handle_connect<B>(state: Arc<ProxyState>, req: Request<B>) -> Response<Full<Bytes>> {
+    let raw = req
+        .uri()
+        .authority()
+        .map(|a| a.as_str().to_string())
+        .unwrap_or_default();
+    if state.mitm.is_none() {
+        warn!("CONNECT refused: TLS interception is not enabled");
+        state.record_decision(
+            &connect_audit_host(&raw),
+            "",
+            CONNECT_METHOD,
+            Decision::Blocked { detection_count: 0 },
+        );
+        return connect_refused_response();
+    }
+    let tunnel = match connect_target(&req) {
+        Ok(tunnel) => tunnel,
+        Err(message) => {
+            warn!(reason = message, "rejecting CONNECT request");
+            state.record_decision(
+                &connect_audit_host(&raw),
+                "",
+                CONNECT_METHOD,
+                Decision::Blocked { detection_count: 0 },
+            );
+            return error_response(StatusCode::BAD_REQUEST, message);
+        }
+    };
+    info!(host = %tunnel.host, port = tunnel.port, "CONNECT accepted; terminating TLS");
+    let slot = req.extensions().get::<ConnectionSlot>().cloned();
+    let on_upgrade = hyper::upgrade::on(req);
+    tokio::spawn(run_tunnel(Arc::clone(&state), tunnel, on_upgrade, slot));
+    connection_established_response()
+}
+
+/// Parse the CONNECT request target. It must be authority-form, carry an
+/// explicit port, and hold no userinfo (RFC 9110 §9.3.6).
+fn connect_target<B>(req: &Request<B>) -> Result<Authority, &'static str> {
+    let bare_target = req.uri().scheme().is_none()
+        && req
+            .uri()
+            .path_and_query()
+            .is_none_or(|pq| pq.as_str().is_empty());
+    if !bare_target {
+        return Err(CONNECT_REJECTED);
+    }
+    let raw = req.uri().authority().ok_or(CONNECT_REJECTED)?;
+    host::authority_explicit_port(raw.as_str()).map_err(|_| CONNECT_REJECTED)
+}
+
+/// Serve the inspected inner connection of one CONNECT tunnel.
+///
+/// Waits for the 200 response to finish, then runs the tunnel under
+/// [`TUNNEL_LIFETIME`]. `_slot` keeps the connection slot until the tunnel
+/// ends, so tunnels count against [`MAX_CONCURRENT_CONNECTIONS`].
+async fn run_tunnel(
+    state: Arc<ProxyState>,
+    tunnel: Authority,
+    on_upgrade: OnUpgrade,
+    _slot: Option<ConnectionSlot>,
+) {
+    let Some(ca) = state.mitm.as_ref().map(|m| Arc::clone(&m.ca)) else {
+        return;
+    };
+    let label = authority_label(&tunnel);
+    let upgraded = match tokio::time::timeout(UPGRADE_TIMEOUT, on_upgrade).await {
+        Ok(Ok(upgraded)) => upgraded,
+        Ok(Err(e)) => {
+            warn!(error = %e, host = %label, "CONNECT upgrade failed");
+            return;
+        }
+        Err(_) => {
+            warn!(host = %label, "CONNECT upgrade timed out");
+            return;
+        }
+    };
+    let serving = serve_tunnel(state, tunnel, ca, upgraded);
+    if tokio::time::timeout(TUNNEL_LIFETIME, serving)
+        .await
+        .is_err()
+    {
+        warn!(host = %label, "CONNECT tunnel reached its lifetime limit; closing");
+    }
+}
+
+/// Terminate TLS on an upgraded CONNECT connection, then inspect its
+/// HTTP/1.1 requests.
+async fn serve_tunnel(
+    state: Arc<ProxyState>,
+    tunnel: Authority,
+    ca: Arc<EphemeralCa>,
+    upgraded: hyper::upgrade::Upgraded,
+) {
+    let label = authority_label(&tunnel);
+    let config = match ca.mint_leaf(&tunnel.host) {
+        Ok(config) => config,
+        Err(e) => {
+            warn!(error = %e, host = %label, "leaf certificate not issued; tunnel refused");
+            state.record_decision(
+                &label,
+                "",
+                CONNECT_METHOD,
+                Decision::Blocked { detection_count: 0 },
+            );
+            return;
+        }
+    };
+    let acceptor = TlsAcceptor::from(config);
+    let tls = match tokio::time::timeout(
+        TLS_HANDSHAKE_TIMEOUT,
+        acceptor.accept(TokioIo::new(upgraded)),
+    )
+    .await
+    {
+        Ok(Ok(stream)) => stream,
+        Ok(Err(e)) => {
+            debug!(error = %e, host = %label, "TLS handshake with workspace failed");
+            return;
+        }
+        Err(_) => {
+            warn!(host = %label, "TLS handshake with workspace timed out");
+            return;
+        }
+    };
+    if !sni_matches(tls.get_ref().1.server_name(), &tunnel.host) {
+        warn!(host = %label, "TLS server name does not match the CONNECT target; tunnel closed");
+        return;
+    }
+    let svc = service_fn(move |req: Request<Incoming>| {
+        let state = Arc::clone(&state);
+        let tunnel = tunnel.clone();
+        async move { Ok::<_, Infallible>(tunnel_request(state, req, tunnel).await) }
+    });
+    if let Err(e) = http1::Builder::new()
+        .serve_connection(TokioIo::new(tls), svc)
+        .await
+    {
+        debug!(error = %e, host = %label, "tunnel connection closed with error");
+    }
+}
+
+/// Inspect one request inside a tunnel. A nested CONNECT is refused.
+async fn tunnel_request(
+    state: Arc<ProxyState>,
+    req: Request<Incoming>,
+    tunnel: Authority,
+) -> Response<Full<Bytes>> {
+    if req.method() == Method::CONNECT {
+        state.record_decision(
+            &authority_label(&tunnel),
+            "",
+            CONNECT_METHOD,
+            Decision::Blocked { detection_count: 0 },
+        );
+        return connect_refused_response();
+    }
+    inspect(state, req, Transport::Tunnel(tunnel)).await
+}
+
+/// True when the client sent no server name, or sent the CONNECT host.
+/// A different name means the workspace asked for another origin.
+fn sni_matches(server_name: Option<&str>, host: &str) -> bool {
+    server_name.is_none_or(|sni| sni.eq_ignore_ascii_case(host))
+}
+
+/// `host:port` text for one authority, used in audit lines.
+fn authority_label(authority: &Authority) -> String {
+    format!("{}:{}", authority.host, authority.port)
+}
+
+/// The CONNECT target for an audit line. Empty unless it parses.
+fn connect_audit_host(raw: &str) -> String {
+    host::authority_explicit_port(raw).map_or_else(|_| String::new(), |a| authority_label(&a))
 }
 
 /// The `Host:` value for an audit line on a rejected request. Empty unless
@@ -688,39 +1104,106 @@ pub fn decision_line(
     }))
 }
 
+/// Send an inspected request upstream. A cleartext request goes out as
+/// `http://`. A tunnel request goes out as `https://`, to the tunnel target
+/// over a verified TLS connection.
 async fn forward(
     state: &ProxyState,
+    transport: &Transport,
     method: Method,
     host: &str,
     target: &str,
     headers: &hyper::HeaderMap,
     body: Bytes,
 ) -> Response<Full<Bytes>> {
-    let uri = format!("http://{host}{target}");
     let mut outbound = headers.clone();
     strip_hop_by_hop(&mut outbound);
-    let mut builder = Request::builder().method(method).uri(&uri);
-    for (key, value) in &outbound {
+    let (scheme, authority) = match transport {
+        Transport::Cleartext => ("http", host.to_string()),
+        Transport::Tunnel(tunnel) if tunnel.port == host::TLS_DEFAULT_PORT => {
+            ("https", tunnel.host.clone())
+        }
+        Transport::Tunnel(tunnel) => ("https", authority_label(tunnel)),
+    };
+    let uri = match outbound_uri(scheme, &authority, target) {
+        Ok(uri) => uri,
+        Err(e) => {
+            warn!(error = %e, host = %host, "failed to build upstream URI");
+            return error_response(StatusCode::BAD_GATEWAY, "could not build upstream request");
+        }
+    };
+    let req = match upstream_request(method, uri, &outbound, body) {
+        Ok(req) => req,
+        Err(response) => return response,
+    };
+    match transport {
+        Transport::Cleartext => send_upstream(&state.client, req, state.max_body_bytes, host).await,
+        Transport::Tunnel(_) => {
+            let Some(mitm) = state.mitm.as_ref() else {
+                return error_response(StatusCode::BAD_GATEWAY, "upstream request failed");
+            };
+            send_upstream(&mitm.client, req, state.max_body_bytes, host).await
+        }
+    }
+}
+
+/// Build an outbound URI from typed parts. The target must be origin-form,
+/// which [`destination`] guarantees before any forward.
+fn outbound_uri(scheme: &'static str, authority: &str, target: &str) -> Result<Uri, http::Error> {
+    Uri::builder()
+        .scheme(scheme)
+        .authority(authority)
+        .path_and_query(target)
+        .build()
+}
+
+/// Build the upstream request. The body length is always recomputed,
+/// because the body may have been redacted.
+fn upstream_request(
+    method: Method,
+    uri: Uri,
+    outbound: &hyper::HeaderMap,
+    body: Bytes,
+) -> Result<Request<Full<Bytes>>, Response<Full<Bytes>>> {
+    let mut builder = Request::builder().method(method).uri(uri);
+    for (key, value) in outbound {
         if key != HOST {
             builder = builder.header(key, value);
         }
     }
-    // The body may have been redacted, so the length is always recomputed.
     builder = builder.header(CONTENT_LENGTH, body.len());
+    builder.body(Full::new(body)).map_err(|e| {
+        warn!(error = %e, "failed to build upstream request");
+        error_response(StatusCode::BAD_GATEWAY, "could not build upstream request")
+    })
+}
 
-    let req = match builder.body(Full::new(body)) {
-        Ok(r) => r,
-        Err(e) => {
-            warn!(error = %e, host = %host, "failed to build upstream request");
-            return error_response(StatusCode::BAD_GATEWAY, "could not build upstream request");
+/// Send one request with `client` and relay the bounded response. The
+/// exchange, including the response body read, has [`UPSTREAM_TIMEOUT`].
+async fn send_upstream<C>(
+    client: &Client<C, Full<Bytes>>,
+    req: Request<Full<Bytes>>,
+    limit: usize,
+    host: &str,
+) -> Response<Full<Bytes>>
+where
+    C: Connect + Clone + Send + Sync + 'static,
+{
+    let exchange = async {
+        match client.request(req).await {
+            Ok(resp) => Ok(relay_response(resp, limit).await),
+            Err(e) => Err(e),
         }
     };
-
-    match state.client.request(req).await {
-        Ok(resp) => relay_response(resp, state.max_body_bytes).await,
-        Err(e) => {
+    match tokio::time::timeout(UPSTREAM_TIMEOUT, exchange).await {
+        Ok(Ok(response)) => response,
+        Ok(Err(e)) => {
             warn!(error = %e, host = %host, "upstream request failed");
             error_response(StatusCode::BAD_GATEWAY, "upstream request failed")
+        }
+        Err(_) => {
+            warn!(host = %host, "upstream request timed out");
+            error_response(StatusCode::GATEWAY_TIMEOUT, "upstream request timed out")
         }
     }
 }
@@ -755,6 +1238,25 @@ where
 
 fn error_response(status: StatusCode, message: &str) -> Response<Full<Bytes>> {
     json_response(status, &format!(r#"{{"error":"{message}"}}"#))
+}
+
+/// The 200 that opens a CONNECT tunnel. It carries no body.
+fn connection_established_response() -> Response<Full<Bytes>> {
+    let mut response = Response::new(Full::new(Bytes::new()));
+    *response.status_mut() = StatusCode::OK;
+    response
+}
+
+/// 405 for a CONNECT the proxy will not open. Names no host or policy.
+fn connect_refused_response() -> Response<Full<Bytes>> {
+    let body = serde_json::json!({
+        "error": {
+            "type": "connect_policy_violation",
+            "code": "connect_refused",
+        }
+    })
+    .to_string();
+    json_response(StatusCode::METHOD_NOT_ALLOWED, &body)
 }
 
 fn blocked_response(detection_count: usize) -> Response<Full<Bytes>> {
@@ -1156,6 +1658,10 @@ mod tests {
     }
 
     fn credential_rules(allowed_hosts: &[&str]) -> Vec<CredentialRule> {
+        credential_rules_with(allowed_hosts, false)
+    }
+
+    fn credential_rules_with(allowed_hosts: &[&str], require_tls: bool) -> Vec<CredentialRule> {
         static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let mut secret = std::env::temp_dir();
         let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -1166,6 +1672,7 @@ mod tests {
             header_name: "Authorization".to_string(),
             placeholder: CRED_PLACEHOLDER.to_string(),
             allowed_hosts: allowed_hosts.iter().map(|h| (*h).to_string()).collect(),
+            require_tls,
             secret: crate::credentials::SecretSourceConfig {
                 env: None,
                 file: Some(secret),
@@ -1771,5 +2278,348 @@ mod tests {
                 v["decision"],
             );
         }
+    }
+
+    fn connect_req(uri: &str) -> Request<Full<Bytes>> {
+        Request::builder()
+            .method(Method::CONNECT)
+            .uri(uri)
+            .body(Full::new(Bytes::new()))
+            .expect("request")
+    }
+
+    fn mitm_state() -> Arc<ProxyState> {
+        let ca = Arc::new(EphemeralCa::generate().expect("ca"));
+        Arc::new(
+            ProxyState::new(Arc::new(engine_with("audit", &[])), 1024)
+                .with_tls_mitm(ca)
+                .expect("mitm"),
+        )
+    }
+
+    #[tokio::test]
+    async fn connect_without_mitm_is_405_and_audited() {
+        let state = state_with(engine_with("audit", &[]), 1024);
+        let resp = handle_request(state.clone(), connect_req("127.0.0.1:443")).await;
+
+        assert_eq!(resp.status(), StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(
+            recorded(&state),
+            vec![Decision::Blocked { detection_count: 0 }],
+        );
+        let lines = recorded_lines(&state);
+        assert!(
+            lines.iter().any(|l| l.contains("\"method\":\"CONNECT\"")
+                && l.contains("\"decision\":\"blocked\"")
+                && l.contains("127.0.0.1:443")),
+            "no blocked CONNECT line: {lines:?}",
+        );
+    }
+
+    #[tokio::test]
+    async fn connect_with_malformed_authority_is_400_and_audited() {
+        let state = mitm_state();
+        for uri in [
+            "user@127.0.0.1:443",
+            "127.0.0.1:0",
+            "https://api.example.com:443",
+        ] {
+            let resp = handle_request(state.clone(), connect_req(uri)).await;
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{uri}");
+        }
+        assert_eq!(recorded(&state).len(), 3);
+    }
+
+    #[tokio::test]
+    async fn connect_with_interception_answers_200_before_any_tls() {
+        let state = mitm_state();
+        let resp = handle_request(state.clone(), connect_req("127.0.0.1:443")).await;
+
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(
+            recorded(&state).is_empty(),
+            "an accepted tunnel records no decision at CONNECT time",
+        );
+    }
+
+    #[test]
+    fn tunnel_destination_defaults_to_443_and_mismatch_is_421() {
+        let tunnel = host::authority_explicit_port("api.example.com:443").expect("tunnel");
+        let transport = Transport::Tunnel(tunnel);
+
+        let ok = Request::builder()
+            .uri("/v1")
+            .header(HOST, "API.example.com")
+            .body(())
+            .expect("request");
+        let (_, authority) = destination(&ok, &transport).expect("match");
+        assert_eq!(authority.port, 443);
+
+        let other_host = Request::builder()
+            .uri("/v1")
+            .header(HOST, "evil.example")
+            .body(())
+            .expect("request");
+        assert_eq!(
+            destination(&other_host, &transport).unwrap_err().0,
+            StatusCode::MISDIRECTED_REQUEST,
+        );
+
+        let other_port = Request::builder()
+            .uri("/v1")
+            .header(HOST, "api.example.com:8443")
+            .body(())
+            .expect("request");
+        assert_eq!(
+            destination(&other_port, &transport).unwrap_err().0,
+            StatusCode::MISDIRECTED_REQUEST,
+        );
+
+        let missing = Request::builder().uri("/v1").body(()).expect("request");
+        assert_eq!(
+            destination(&missing, &transport).unwrap_err().0,
+            StatusCode::BAD_REQUEST,
+        );
+    }
+
+    /// The CONNECT path end to end, without a socket. The server side runs
+    /// hyper's http1 connection with upgrades enabled, as [`serve`] does.
+    /// The client trusts the ephemeral CA, so the inner requests reach the
+    /// inspection path over a verified TLS session.
+    #[tokio::test]
+    async fn connect_tunnel_inspects_inner_requests_over_an_in_memory_pipe() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let ca = Arc::new(EphemeralCa::generate().expect("ca"));
+        let mut roots = RootCertStore::empty();
+        roots.add(ca.ca_cert_der()).expect("root");
+        let engine = engine_with("block", &[(EntityType::Ssn, PiiAction::Block)]);
+        let state = Arc::new(
+            ProxyState::new(Arc::new(engine), 1024)
+                .with_tls_mitm_and_roots(Arc::clone(&ca), roots.clone())
+                .expect("mitm"),
+        );
+
+        let (mut client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let server_state = Arc::clone(&state);
+        let svc = service_fn(move |req: Request<Incoming>| {
+            let state = Arc::clone(&server_state);
+            async move { Ok::<_, Infallible>(handle_request(state, req).await) }
+        });
+        tokio::spawn(async move {
+            let _ = http1::Builder::new()
+                .serve_connection(TokioIo::new(server_io), svc)
+                .with_upgrades()
+                .await;
+        });
+
+        client_io
+            .write_all(b"CONNECT api.example.com:443 HTTP/1.1\r\nHost: api.example.com:443\r\n\r\n")
+            .await
+            .expect("write CONNECT");
+        let mut head = Vec::new();
+        let mut byte = [0_u8; 1];
+        while !head.ends_with(b"\r\n\r\n") {
+            let n = client_io.read(&mut byte).await.expect("read head");
+            assert_eq!(n, 1, "server closed before the CONNECT head");
+            head.push(byte[0]);
+        }
+        assert!(
+            String::from_utf8_lossy(&head).starts_with("HTTP/1.1 200"),
+            "CONNECT not accepted",
+        );
+
+        let connector =
+            tokio_rustls::TlsConnector::from(Arc::new(tls::client_config(roots).expect("cfg")));
+        let name = rustls::pki_types::ServerName::try_from("api.example.com").expect("name");
+        let tls = connector
+            .connect(name, client_io)
+            .await
+            .expect("tls to proxy");
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
+            .await
+            .expect("handshake");
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+
+        let ssn = Request::builder()
+            .method(Method::POST)
+            .uri("/v1/x")
+            .header(HOST, "api.example.com:443")
+            .body(Full::new(Bytes::from_static(b"my ssn is 123-45-6789")))
+            .expect("request");
+        let resp = sender.send_request(ssn).await.expect("inner response");
+        assert_eq!(
+            resp.status(),
+            StatusCode::FORBIDDEN,
+            "PII block inside tunnel"
+        );
+
+        let spoof = Request::builder()
+            .method(Method::GET)
+            .uri("/v1/x")
+            .header(HOST, "evil.example")
+            .body(Full::new(Bytes::new()))
+            .expect("request");
+        let resp = sender.send_request(spoof).await.expect("inner response");
+        assert_eq!(
+            resp.status(),
+            StatusCode::MISDIRECTED_REQUEST,
+            "Host mismatch"
+        );
+
+        assert_eq!(
+            recorded(&state),
+            vec![
+                Decision::Blocked { detection_count: 1 },
+                Decision::Blocked { detection_count: 0 },
+            ],
+        );
+    }
+
+    #[tokio::test]
+    async fn require_tls_rule_refuses_cleartext_with_403_and_no_forward() {
+        // Port 1 has no listener. A 403 proves the request never reached forward.
+        let state = Arc::new(
+            ProxyState::new(Arc::new(engine_with("audit", &[])), 1024)
+                .with_credentials(credential_rules_with(&["127.0.0.1"], true)),
+        );
+        let req = post_with_auth("127.0.0.1:1", &format!("Bearer {CRED_PLACEHOLDER}"));
+        let resp = handle_request(state.clone(), req).await;
+
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        let body = resp.collect().await.expect("body").to_bytes();
+        let text = String::from_utf8_lossy(&body).to_string();
+        assert!(text.contains("credential_blocked"));
+        assert_eq!(
+            recorded(&state),
+            vec![Decision::Blocked { detection_count: 0 }],
+        );
+    }
+
+    fn bodyless(method: Method, uri: &str, host: &str) -> Request<Full<Bytes>> {
+        Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(HOST, host)
+            .body(Full::new(Bytes::new()))
+            .expect("request")
+    }
+
+    #[tokio::test]
+    async fn trace_request_is_405_audited_and_never_forwarded() {
+        // Port 1 has no listener. A 405 proves the request never reached forward.
+        let state = state_with(engine_with("audit", &[]), 1024);
+        let req = bodyless(Method::TRACE, "/v1/x", "127.0.0.1:1");
+        let resp = handle_request(state.clone(), req).await;
+
+        assert_eq!(resp.status(), StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(
+            recorded(&state),
+            vec![Decision::Blocked { detection_count: 0 }],
+        );
+        assert!(
+            recorded_lines(&state)
+                .iter()
+                .any(|l| l.contains("\"decision\":\"blocked\"") && l.contains("TRACE")),
+            "no blocked TRACE line",
+        );
+    }
+
+    #[tokio::test]
+    async fn trace_inside_a_tunnel_is_405_before_forwarding() {
+        let state = state_with(engine_with("audit", &[]), 1024);
+        let tunnel = host::authority_explicit_port("127.0.0.1:1").expect("tunnel");
+        let req = bodyless(Method::TRACE, "/v1/x", "127.0.0.1:1");
+        let resp = inspect(state.clone(), req, Transport::Tunnel(tunnel)).await;
+
+        assert_eq!(resp.status(), StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(
+            recorded(&state),
+            vec![Decision::Blocked { detection_count: 0 }],
+        );
+    }
+
+    #[tokio::test]
+    async fn asterisk_form_options_is_400_audited_and_never_forwarded() {
+        let state = state_with(engine_with("audit", &[]), 1024);
+        let req = bodyless(Method::OPTIONS, "*", "127.0.0.1:1");
+        let resp = handle_request(state.clone(), req).await;
+
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            recorded(&state),
+            vec![Decision::Blocked { detection_count: 0 }],
+        );
+    }
+
+    #[test]
+    fn origin_form_requires_a_leading_slash() {
+        assert!(is_origin_form(&Uri::from_static("/v1/x?q=1")));
+        assert!(!is_origin_form(&Uri::from_static("*")));
+    }
+
+    #[test]
+    fn outbound_uri_is_built_from_typed_parts() {
+        let uri = outbound_uri("https", "api.example.com:8443", "/v1/x?q=1").expect("uri");
+        assert_eq!(uri.to_string(), "https://api.example.com:8443/v1/x?q=1");
+        let plain = outbound_uri("http", "example.com", "/").expect("uri");
+        assert_eq!(plain.to_string(), "http://example.com/");
+    }
+
+    #[test]
+    fn sni_must_match_the_connect_host_when_present() {
+        assert!(sni_matches(None, "api.example.com"));
+        assert!(sni_matches(Some("api.example.com"), "api.example.com"));
+        assert!(sni_matches(Some("API.example.com"), "api.example.com"));
+        assert!(!sni_matches(Some("evil.example"), "api.example.com"));
+    }
+
+    #[test]
+    fn descriptor_exhaustion_is_transient_and_other_errors_are_not() {
+        use std::io;
+        assert!(is_descriptor_exhaustion(&io::Error::from_raw_os_error(24)));
+        assert!(is_descriptor_exhaustion(&io::Error::from_raw_os_error(23)));
+        assert!(is_transient_accept_error(&io::Error::from_raw_os_error(24)));
+        assert!(is_transient_accept_error(&io::Error::from(
+            io::ErrorKind::ConnectionReset
+        )));
+        assert!(!is_descriptor_exhaustion(&io::Error::from(
+            io::ErrorKind::ConnectionReset
+        )));
+        assert!(!is_transient_accept_error(&io::Error::from(
+            io::ErrorKind::PermissionDenied
+        )));
+    }
+
+    #[tokio::test]
+    async fn connection_beyond_the_limit_is_dropped_without_a_response() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpStream;
+
+        let state = state_with(engine_with("audit", &[]), 1024);
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(serve_with_limit(listener, state, 1));
+
+        // A request with no Host header gets a local 400, so the first
+        // connection stays open and keeps the only slot.
+        let mut first = TcpStream::connect(addr).await.expect("first");
+        first
+            .write_all(b"GET /v1/x HTTP/1.1\r\n\r\n")
+            .await
+            .expect("write");
+        let mut buf = vec![0_u8; 512];
+        let n = first.read(&mut buf).await.expect("first response");
+        assert!(String::from_utf8_lossy(&buf[..n]).starts_with("HTTP/1.1 400"));
+
+        let mut second = TcpStream::connect(addr).await.expect("second");
+        let mut rest = Vec::new();
+        let read = tokio::time::timeout(Duration::from_secs(5), second.read_to_end(&mut rest))
+            .await
+            .expect("second connection must be closed, not held open");
+        assert_eq!(read.expect("read"), 0, "over-limit connection got bytes");
+        drop(first);
     }
 }

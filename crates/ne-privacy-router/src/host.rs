@@ -9,14 +9,19 @@
 //! exact hostnames and ports, so the parser accepts one canonical form only:
 //! a lowercase hostname, optionally followed by `:port`. Anything else
 //! (userinfo, whitespace, wildcards, empty labels, bad ports) is rejected.
-//! This proxy speaks HTTP/1.1 only, so an omitted port means port 80.
+//! A cleartext request that omits a port means port 80. A request inside
+//! a TLS CONNECT tunnel that omits a port means port 443. A CONNECT target
+//! must name its port explicitly.
 
 use std::net::Ipv6Addr;
 
 use thiserror::Error;
 
-/// Port used when a `Host:` value or an allowlist entry omits one.
+/// Port used when a cleartext `Host:` value or allowlist entry omits one.
 pub const DEFAULT_PORT: u16 = 80;
+
+/// Port used when a `Host:` value inside a TLS tunnel omits one.
+pub const TLS_DEFAULT_PORT: u16 = 443;
 
 /// Why a `Host:` value was rejected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
@@ -33,6 +38,9 @@ pub enum HostError {
     /// The port is missing, not numeric, or outside 1..=65535.
     #[error("host port is invalid")]
     InvalidPort,
+    /// The value names no port, and the caller requires one.
+    #[error("host value has no explicit port")]
+    MissingPort,
 }
 
 /// Canonical destination named by a `Host:` value or an allowlist entry.
@@ -48,7 +56,34 @@ pub struct Authority {
 }
 
 /// Parse a `Host:` value into its canonical host and effective port.
+/// An omitted port means [`DEFAULT_PORT`].
 pub fn authority(raw: &str) -> Result<Authority, HostError> {
+    authority_with_default(raw, DEFAULT_PORT)
+}
+
+/// Parse a value and use `default_port` when it names no port.
+pub fn authority_with_default(raw: &str, default_port: u16) -> Result<Authority, HostError> {
+    let (host, port) = split_host_port(raw)?;
+    Ok(Authority {
+        host,
+        port: port.unwrap_or(default_port),
+    })
+}
+
+/// Parse a CONNECT target. The port must be explicit (RFC 9110 §9.3.6).
+pub fn authority_explicit_port(raw: &str) -> Result<Authority, HostError> {
+    let (host, port) = split_host_port(raw)?;
+    Ok(Authority {
+        host,
+        port: port.ok_or(HostError::MissingPort)?,
+    })
+}
+
+/// Split a value into its canonical lowercase host and its explicit port.
+///
+/// The port is `None` when the value names none. Callers choose the
+/// default. Userinfo, whitespace, wildcards, and bad ports are rejected.
+pub fn split_host_port(raw: &str) -> Result<(String, Option<u16>), HostError> {
     if raw.is_empty() {
         return Err(HostError::Empty);
     }
@@ -80,17 +115,11 @@ pub fn authority(raw: &str) -> Result<Authority, HostError> {
         }
     };
 
-    let port = match port {
-        Some(text) => parse_port(text)?,
-        None => DEFAULT_PORT,
-    };
+    let port = port.map(parse_port).transpose()?;
     if !host.starts_with('[') {
         validate_dns_name(&host)?;
     }
-    Ok(Authority {
-        host: host.to_ascii_lowercase(),
-        port,
-    })
+    Ok((host.to_ascii_lowercase(), port))
 }
 
 /// Return the lowercase hostname of a `Host:` value, with any port removed.
@@ -271,5 +300,58 @@ mod tests {
     #[test]
     fn rejects_unclosed_bracket() {
         assert_eq!(hostname("[::1"), Err(HostError::Malformed));
+    }
+
+    #[test]
+    fn tls_default_port_applies_only_when_requested() {
+        assert_eq!(
+            authority_with_default("a.test", TLS_DEFAULT_PORT)
+                .unwrap()
+                .port,
+            443
+        );
+        assert_eq!(
+            authority_with_default("a.test:8443", TLS_DEFAULT_PORT)
+                .unwrap()
+                .port,
+            8443
+        );
+        assert_eq!(authority("a.test").unwrap().port, 80);
+    }
+
+    #[test]
+    fn connect_target_requires_explicit_port() {
+        let a = authority_explicit_port("Api.Example.com:443").unwrap();
+        assert_eq!(a.host, "api.example.com");
+        assert_eq!(a.port, 443);
+        assert_eq!(authority_explicit_port("[::1]:8443").unwrap().port, 8443);
+        assert_eq!(
+            authority_explicit_port("api.example.com"),
+            Err(HostError::MissingPort)
+        );
+        assert_eq!(
+            authority_explicit_port("[::1]"),
+            Err(HostError::MissingPort)
+        );
+    }
+
+    #[test]
+    fn connect_target_rejects_userinfo_port_zero_and_malformed_host() {
+        assert_eq!(
+            authority_explicit_port("user@api.example.com:443"),
+            Err(HostError::ForbiddenCharacter)
+        );
+        assert_eq!(
+            authority_explicit_port("api.example.com:0"),
+            Err(HostError::InvalidPort)
+        );
+        assert_eq!(
+            authority_explicit_port("*.example.com:443"),
+            Err(HostError::Malformed)
+        );
+        assert_eq!(
+            authority_explicit_port("api.example.com:"),
+            Err(HostError::InvalidPort)
+        );
     }
 }

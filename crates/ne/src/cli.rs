@@ -306,6 +306,11 @@ pub struct PrivacyRouterArgs {
     /// Emit one JSON line per scan decision on stdout.
     #[arg(long, env = "NE_PRIVACY_ROUTER_EMIT_AUDIT_STDOUT", action = ArgAction::SetTrue)]
     pub emit_audit_stdout: bool,
+
+    /// Write the public CA certificate (PEM) here at startup, for workspace trust.
+    /// The CA key is never written.
+    #[arg(long, env = "NE_PRIVACY_ROUTER_CA_CERT_OUT")]
+    pub ca_cert_out: Option<PathBuf>,
 }
 
 #[derive(Debug, Parser)]
