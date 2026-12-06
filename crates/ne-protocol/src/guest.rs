@@ -21,11 +21,96 @@
 //! assert_eq!(encoded, r#"{"op":"ping"}"#);
 //! ```
 
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use serde::{Deserialize, Serialize};
 
 /// Wire protocol version for the guest channel. Bumped on
 /// incompatible request/response schema changes.
 pub const GUEST_PROTOCOL_VERSION: u32 = 1;
+
+/// Guest vsock port the `ne-guest-agent` listens on by convention.
+pub const DEFAULT_GUEST_AGENT_VSOCK_PORT: u32 = 52;
+
+/// Maximum raw bytes carried by one streamed stdout or stderr chunk
+/// (64 KiB).
+pub const MAX_STREAM_CHUNK_BYTES: usize = 64 * 1024;
+
+/// Maximum raw bytes carried by one host-to-guest vsock channel frame
+/// (64 KiB), in either direction.
+pub const MAX_VSOCK_FRAME_BYTES: usize = 64 * 1024;
+
+/// Maximum encoded length of one NDJSON streaming line. A 64 KiB chunk
+/// encodes to 87,384 base64 characters; the rest is envelope headroom.
+pub const MAX_STREAM_LINE_BYTES: usize = 128 * 1024;
+
+/// Maximum raw bytes one streamed command may emit on each of stdout and
+/// stderr (16 MiB per pipe). The guest drops output past this budget and
+/// reports `truncated`; the host rejects a stream that exceeds it.
+pub const MAX_STREAM_OUTPUT_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Maximum stdout and stderr chunk events in one command stream. The guest
+/// drops output past this count and reports `truncated`; the host rejects a
+/// stream that exceeds it.
+pub const MAX_STREAM_CHUNK_EVENTS: u64 = 1 << 20;
+
+/// A chunk failed its size or encoding bound.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ChunkError {
+    /// The raw chunk is larger than the bound.
+    #[error("chunk of {len} bytes exceeds the {max}-byte bound")]
+    TooLarge {
+        /// Raw (or decoded-upper-bound) length of the chunk.
+        len: usize,
+        /// The bound that applied.
+        max: usize,
+    },
+    /// The chunk is not valid standard base64.
+    #[error("chunk is not valid base64: {0}")]
+    InvalidEncoding(String),
+}
+
+/// Encode `data` as standard base64 after checking it against `max`.
+///
+/// # Errors
+/// [`ChunkError::TooLarge`] when `data.len() > max`.
+pub fn encode_bounded_chunk(data: &[u8], max: usize) -> Result<String, ChunkError> {
+    if data.len() > max {
+        return Err(ChunkError::TooLarge {
+            len: data.len(),
+            max,
+        });
+    }
+    Ok(BASE64.encode(data))
+}
+
+/// Decode a standard base64 chunk and check it against `max`.
+///
+/// The encoded length is checked before decoding, so an oversized chunk
+/// never allocates its decoded form.
+///
+/// # Errors
+/// [`ChunkError::TooLarge`] when the chunk can hold more than `max` bytes;
+/// [`ChunkError::InvalidEncoding`] when it is not valid base64.
+pub fn decode_bounded_chunk(data_b64: &str, max: usize) -> Result<Vec<u8>, ChunkError> {
+    let encoded_max = max.div_ceil(3).saturating_mul(4);
+    if data_b64.len() > encoded_max {
+        return Err(ChunkError::TooLarge {
+            len: data_b64.len() / 4 * 3,
+            max,
+        });
+    }
+    let data = BASE64
+        .decode(data_b64)
+        .map_err(|e| ChunkError::InvalidEncoding(e.to_string()))?;
+    if data.len() > max {
+        return Err(ChunkError::TooLarge {
+            len: data.len(),
+            max,
+        });
+    }
+    Ok(data)
+}
 
 /// Operations the guest agent accepts.
 ///
@@ -39,6 +124,12 @@ pub enum GuestRequest {
     Ping,
     /// Execute one command inside the guest and return its output.
     RunCommand(RunCommandRequest),
+    /// Execute one command inside the guest and stream its output as
+    /// NDJSON [`GuestStreamEvent`] lines. The stream ends with
+    /// [`GuestStreamEvent::Completed`] or [`GuestStreamEvent::Error`], and
+    /// the guest then closes the connection. If the host closes the
+    /// connection first, the guest kills the command.
+    RunCommandStream(RunCommandRequest),
     /// Atomically write a file under the guest's `/workspace` jail.
     WriteFile(WriteFileRequest),
     /// Read a file from under the guest's `/workspace` jail.
@@ -119,6 +210,90 @@ pub struct CommandCompleted {
     /// (additive wire-compat; the guest image is upgraded independently).
     #[serde(default)]
     pub truncated: bool,
+}
+
+/// One NDJSON line of a [`GuestRequest::RunCommandStream`] reply.
+///
+/// `seq` starts at 1 and increases by one for every event except
+/// [`Self::Error`]. Chunk data is standard base64 of at most
+/// [`MAX_STREAM_CHUNK_BYTES`] raw bytes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum GuestStreamEvent {
+    /// A chunk of command stdout.
+    Stdout {
+        /// Per-stream event sequence.
+        seq: u64,
+        /// Base64 chunk bytes.
+        data_b64: String,
+    },
+    /// A chunk of command stderr.
+    Stderr {
+        /// Per-stream event sequence.
+        seq: u64,
+        /// Base64 chunk bytes.
+        data_b64: String,
+    },
+    /// The command exited. Always the last event of a successful stream.
+    Completed {
+        /// Per-stream event sequence.
+        seq: u64,
+        /// Process exit code (`-1` if terminated by a signal).
+        exit_code: i32,
+        /// Wall-clock duration the command ran for.
+        elapsed_ms: u64,
+        /// True if output past the per-stream cap was dropped.
+        truncated: bool,
+    },
+    /// The stream failed. Always the last event of a failed stream.
+    Error {
+        /// Stable, machine-readable error classifier.
+        kind: GuestErrorKind,
+        /// Human-readable message; never load-bearing for control flow.
+        message: String,
+    },
+}
+
+impl GuestStreamEvent {
+    /// Build a stdout event, rejecting a chunk over [`MAX_STREAM_CHUNK_BYTES`].
+    ///
+    /// # Errors
+    /// [`ChunkError::TooLarge`] for an oversized chunk.
+    pub fn stdout(seq: u64, data: &[u8]) -> Result<Self, ChunkError> {
+        Ok(Self::Stdout {
+            seq,
+            data_b64: encode_bounded_chunk(data, MAX_STREAM_CHUNK_BYTES)?,
+        })
+    }
+
+    /// Build a stderr event, rejecting a chunk over [`MAX_STREAM_CHUNK_BYTES`].
+    ///
+    /// # Errors
+    /// [`ChunkError::TooLarge`] for an oversized chunk.
+    pub fn stderr(seq: u64, data: &[u8]) -> Result<Self, ChunkError> {
+        Ok(Self::Stderr {
+            seq,
+            data_b64: encode_bounded_chunk(data, MAX_STREAM_CHUNK_BYTES)?,
+        })
+    }
+
+    /// The event sequence, or `None` for [`Self::Error`].
+    #[must_use]
+    pub fn seq(&self) -> Option<u64> {
+        match self {
+            Self::Stdout { seq, .. } | Self::Stderr { seq, .. } | Self::Completed { seq, .. } => {
+                Some(*seq)
+            }
+            Self::Error { .. } => None,
+        }
+    }
+
+    /// True for the events that end a stream.
+    #[must_use]
+    pub fn is_terminal(&self) -> bool {
+        matches!(self, Self::Completed { .. } | Self::Error { .. })
+    }
 }
 
 /// Atomic file write inside the guest's jail root.
@@ -225,6 +400,112 @@ mod tests {
         let json = serde_json::to_string(&req).expect("serialize");
         let back: GuestRequest = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(back, req);
+    }
+
+    #[test]
+    fn run_command_stream_request_roundtrips() {
+        let req = GuestRequest::RunCommandStream(RunCommandRequest {
+            command: "/bin/cat".into(),
+            args: vec!["-".into()],
+            timeout_ms: 0,
+        });
+        let json = serde_json::to_string(&req).expect("serialize");
+        assert!(json.contains(r#""op":"run_command_stream""#), "got {json}");
+        let back: GuestRequest = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(back, req);
+    }
+
+    #[test]
+    fn stream_events_roundtrip_with_snake_case_tags() {
+        let events = [
+            (
+                GuestStreamEvent::stdout(1, b"hello").expect("stdout"),
+                "stdout",
+            ),
+            (
+                GuestStreamEvent::stderr(2, b"oops").expect("stderr"),
+                "stderr",
+            ),
+            (
+                GuestStreamEvent::Completed {
+                    seq: 3,
+                    exit_code: 7,
+                    elapsed_ms: 12,
+                    truncated: true,
+                },
+                "completed",
+            ),
+            (
+                GuestStreamEvent::Error {
+                    kind: GuestErrorKind::Timeout,
+                    message: "late".into(),
+                },
+                "error",
+            ),
+        ];
+        for (event, tag) in events {
+            let json = serde_json::to_string(&event).expect("serialize");
+            assert!(json.contains(&format!(r#""event":"{tag}""#)), "got {json}");
+            let back: GuestStreamEvent = serde_json::from_str(&json).expect("deserialize");
+            assert_eq!(back, event);
+        }
+    }
+
+    #[test]
+    fn stream_event_seq_and_terminal_flags() {
+        let out = GuestStreamEvent::stdout(4, b"x").expect("stdout");
+        assert_eq!(out.seq(), Some(4));
+        assert!(!out.is_terminal());
+        let err = GuestStreamEvent::Error {
+            kind: GuestErrorKind::Internal,
+            message: String::new(),
+        };
+        assert_eq!(err.seq(), None);
+        assert!(err.is_terminal());
+    }
+
+    #[test]
+    fn chunk_bounds_accept_the_maximum_and_reject_one_more() {
+        let max = vec![0xAB; MAX_STREAM_CHUNK_BYTES];
+        let event = GuestStreamEvent::stdout(1, &max).expect("max chunk fits");
+        let line = serde_json::to_string(&event).expect("serialize");
+        assert!(
+            line.len() < MAX_STREAM_LINE_BYTES,
+            "a maximal chunk must fit the line bound, got {}",
+            line.len()
+        );
+        let GuestStreamEvent::Stdout { data_b64, .. } = event else {
+            panic!("expected stdout");
+        };
+        assert_eq!(
+            decode_bounded_chunk(&data_b64, MAX_STREAM_CHUNK_BYTES).expect("decode"),
+            max
+        );
+
+        let over = vec![0u8; MAX_STREAM_CHUNK_BYTES + 1];
+        assert!(matches!(
+            GuestStreamEvent::stderr(1, &over),
+            Err(ChunkError::TooLarge { .. })
+        ));
+        let over_b64 = BASE64.encode(&over);
+        assert!(matches!(
+            decode_bounded_chunk(&over_b64, MAX_STREAM_CHUNK_BYTES),
+            Err(ChunkError::TooLarge { .. })
+        ));
+    }
+
+    #[test]
+    fn decode_rejects_invalid_base64() {
+        assert!(matches!(
+            decode_bounded_chunk("not base64!", MAX_VSOCK_FRAME_BYTES),
+            Err(ChunkError::InvalidEncoding(_))
+        ));
+    }
+
+    #[test]
+    fn frame_bounds_are_64_kib() {
+        assert_eq!(MAX_STREAM_CHUNK_BYTES, 65_536);
+        assert_eq!(MAX_VSOCK_FRAME_BYTES, 65_536);
     }
 
     #[test]

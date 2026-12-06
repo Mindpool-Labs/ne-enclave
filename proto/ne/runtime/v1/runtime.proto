@@ -2,10 +2,7 @@
 //
 // Maps onto the supervisor's typed NDJSON IPC (see
 // crates/ne-protocol/src/supervisor.rs). Operations are added in compatible
-// releases. The initial API set includes Ping, CreateWorkspace, and
-// DestroyWorkspace.
-// Future operations require an RFC: ExecuteCommand
-// (server-streaming), ForkWorkspace, GetAttestation.
+// releases. New operations require an RFC.
 
 syntax = "proto3";
 
@@ -34,9 +31,30 @@ service Runtime {
   // Run one command inside a workspace. The API daemon relays the
   // call through the supervisor, which opens a vsock connection to
   // the guest agent, asks it to spawn the command, and returns the
-  // captured output. This operation is unary; a later API version can add
-  // server-streaming stdout and stderr chunks.
+  // captured output. This operation is unary; ExecuteCommandStream is the
+  // streaming variant.
   rpc ExecuteCommand(ExecuteCommandRequest) returns (ExecuteCommandResponse);
+
+  // Run one command inside a workspace and stream its output. Each event
+  // carries a per-stream sequence number that starts at 1 and increases by
+  // one. Stdout and stderr chunks hold at most 65536 bytes each, and each
+  // pipe carries at most 16 MiB; output past that is dropped and reported as
+  // `truncated`. The last event is `completed`; a failure ends the stream
+  // with a gRPC status. Cancelling the call stops the command inside the
+  // guest. For this RPC, `timeout_ms` 0 means the supervisor's maximum
+  // command timeout, not "no timeout". A request whose command and
+  // arguments encode to more than 1 MiB is rejected with INVALID_ARGUMENT.
+  rpc ExecuteCommandStream(ExecuteCommandRequest) returns (stream ExecuteCommandEvent);
+
+  // Open a bounded, bidirectional byte channel to a guest vsock port.
+  // The first client message must be `open`; a later `open` is rejected
+  // with INVALID_ARGUMENT. Each `data` frame holds at most 65536 bytes; a
+  // larger frame is rejected with INVALID_ARGUMENT and the channel closes.
+  // The server answers `opened` first, then relays guest bytes as `data`,
+  // and sends `closed` only for an orderly close. Any failure, including an
+  // idle or lifetime timeout, ends the call with a gRPC status. Profiles
+  // without a guest vsock device reject the call with FAILED_PRECONDITION.
+  rpc OpenVsockChannel(stream VsockChannelClientMessage) returns (stream VsockChannelServerMessage);
 
   // Read entries from the supervisor's signed audit event log
   // (per-event Ed25519 + Merkle chain). These events
@@ -303,6 +321,8 @@ message ExecuteCommandRequest {
   // Arguments passed verbatim — no shell interpretation.
   repeated string args = 3;
   // Per-call timeout in milliseconds. 0 disables the timeout.
+  // ExecuteCommandStream treats 0 as the supervisor's maximum command
+  // timeout instead.
   uint32 timeout_ms = 4;
   // Guest vsock port the agent listens on. Defaults to 52 by
   // convention; surfaced as a field so test harnesses can wire to
@@ -324,6 +344,74 @@ message ExecuteCommandResponse {
   // The captured bytes are still valid; only the tail
   // was dropped.
   bool truncated = 6;
+}
+
+// ---- ExecuteCommandStream -----------------------------------------
+
+message ExecuteCommandEvent {
+  string workspace_id = 1;
+  // Per-stream event sequence. Starts at 1 and increases by one.
+  uint64 seq = 2;
+  oneof event {
+    OutputChunk stdout = 3;
+    OutputChunk stderr = 4;
+    CommandCompleted completed = 5;
+  }
+}
+
+// One chunk of raw command output. At most 65536 bytes.
+message OutputChunk {
+  bytes data = 1;
+}
+
+message CommandCompleted {
+  // Process exit code (-1 if terminated by signal).
+  int32 exit_code = 1;
+  // Wall-clock duration the command ran for, milliseconds.
+  uint64 elapsed_ms = 2;
+  // True if the guest dropped output past its per-stream cap.
+  bool truncated = 3;
+}
+
+// ---- OpenVsockChannel ---------------------------------------------
+
+message VsockChannelClientMessage {
+  oneof msg {
+    VsockChannelOpen open = 1;
+    VsockChannelData data = 2;
+  }
+}
+
+message VsockChannelServerMessage {
+  oneof event {
+    VsockChannelOpened opened = 1;
+    VsockChannelData data = 2;
+    VsockChannelClosed closed = 3;
+  }
+}
+
+// First client message on the channel.
+message VsockChannelOpen {
+  string workspace_id = 1;
+  // Guest vsock port to connect to. Must be non-zero. Must not be the guest
+  // agent port (52) or any port that a typed command or file operation used
+  // as its agent port for this workspace; those ports are rejected with
+  // INVALID_ARGUMENT.
+  uint32 guest_port = 2;
+}
+
+// Raw channel bytes in either direction. At most 65536 bytes per frame.
+message VsockChannelData {
+  bytes data = 1;
+}
+
+message VsockChannelOpened {
+  string workspace_id = 1;
+  uint32 guest_port = 2;
+}
+
+message VsockChannelClosed {
+  string reason = 1;
 }
 
 // ---- ListEvents ---------------------------------------------------

@@ -453,6 +453,12 @@ pub enum EventType {
     /// An attestation request was rejected because the nonce was
     /// replayed for the same workspace.
     AttestationReplayed,
+    /// A raw vsock channel to a guest port was opened. Payload contains
+    /// `guest_port` and `host_port`.
+    VsockChannelOpened,
+    /// A raw vsock channel closed. Payload contains `guest_port`,
+    /// `reason`, `bytes_to_guest`, and `bytes_from_guest`.
+    VsockChannelClosed,
 }
 
 /// Request shape for `ListEvents`. The current implementation supports
@@ -713,6 +719,19 @@ mod tests {
         ] {
             let s = serde_json::to_string(&variant).expect("serialize");
             assert_eq!(s, format!("\"{expected}\""), "encoding for {variant:?}");
+            let back: EventType = serde_json::from_str(&s).expect("deserialize");
+            assert_eq!(back, variant);
+        }
+    }
+
+    #[test]
+    fn vsock_channel_event_types_round_trip_through_snake_case() {
+        for (variant, expected) in [
+            (EventType::VsockChannelOpened, "vsock_channel_opened"),
+            (EventType::VsockChannelClosed, "vsock_channel_closed"),
+        ] {
+            let s = serde_json::to_string(&variant).expect("serialize");
+            assert_eq!(s, format!("\"{expected}\""));
             let back: EventType = serde_json::from_str(&s).expect("deserialize");
             assert_eq!(back, variant);
         }

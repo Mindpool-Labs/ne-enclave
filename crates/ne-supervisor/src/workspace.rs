@@ -562,6 +562,16 @@ impl WorkspaceManagerConfig {
     }
 }
 
+/// The host-side guest vsock socket of one workspace instance.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GuestVsockTarget {
+    /// Host-side vsock UDS path.
+    pub uds: PathBuf,
+    /// Identifies the instance that owns `uds`. A replaced workspace gets a
+    /// new value, even when it reuses the same path.
+    pub generation: String,
+}
+
 /// The supervisor's workspace registry.
 #[derive(Debug)]
 pub struct WorkspaceManager {
@@ -1351,6 +1361,31 @@ impl WorkspaceManager {
 
     /// Always returns [`SupervisorErrorKind::Unsupported`] on non-Linux.
     #[allow(clippy::unused_async)]
+    pub async fn guest_vsock_target(
+        &self,
+        _workspace_id: &str,
+    ) -> Result<GuestVsockTarget, (SupervisorErrorKind, String)> {
+        Err((
+            SupervisorErrorKind::Unsupported,
+            "guest vsock requires Linux + KVM".to_string(),
+        ))
+    }
+
+    /// Always returns [`SupervisorErrorKind::Unsupported`] on non-Linux.
+    #[allow(clippy::unused_async)]
+    pub async fn confirm_guest_vsock_target(
+        &self,
+        _workspace_id: &str,
+        _target: &GuestVsockTarget,
+    ) -> Result<(), (SupervisorErrorKind, String)> {
+        Err((
+            SupervisorErrorKind::Unsupported,
+            "guest vsock requires Linux + KVM".to_string(),
+        ))
+    }
+
+    /// Always returns [`SupervisorErrorKind::Unsupported`] on non-Linux.
+    #[allow(clippy::unused_async)]
     pub async fn run_command(&self, _req: RunCommandRequest) -> SupervisorResponse {
         SupervisorResponse::Error {
             kind: SupervisorErrorKind::Unsupported,
@@ -1564,6 +1599,60 @@ impl WorkspaceManager {
                 kind: SupervisorErrorKind::WorkspaceNotFound,
                 message: format!("workspace {workspace_id} not found"),
             }),
+        }
+    }
+
+    /// Resolve the host-side vsock UDS of a registered workspace and the
+    /// boot that owns it.
+    ///
+    /// # Errors
+    /// `WorkspaceNotFound` for an unknown id; `UnsupportedForProfile` for a
+    /// workspace without a guest vsock device.
+    pub async fn guest_vsock_target(
+        &self,
+        workspace_id: &str,
+    ) -> Result<GuestVsockTarget, (SupervisorErrorKind, String)> {
+        let instances = self.instances.lock().await;
+        match instances.get(workspace_id) {
+            Some(WorkspaceExec::Firecracker(instance)) => Ok(GuestVsockTarget {
+                uds: instance.vsock_host_socket.clone(),
+                generation: instance.boot_id.clone(),
+            }),
+            #[cfg(feature = "confidential-cvm")]
+            Some(WorkspaceExec::OpenShell(_)) => Err((
+                SupervisorErrorKind::UnsupportedForProfile,
+                format!("workspace {workspace_id} has no guest vsock device"),
+            )),
+            None => Err((
+                SupervisorErrorKind::WorkspaceNotFound,
+                format!("workspace {workspace_id} not found"),
+            )),
+        }
+    }
+
+    /// Confirm that the boot recorded in `target` still owns
+    /// `workspace_id`. A destroy and re-create since the lookup fails with
+    /// `WorkspaceNotFound`.
+    ///
+    /// # Errors
+    /// `WorkspaceNotFound` when the workspace is gone or was replaced.
+    pub async fn confirm_guest_vsock_target(
+        &self,
+        workspace_id: &str,
+        target: &GuestVsockTarget,
+    ) -> Result<(), (SupervisorErrorKind, String)> {
+        let instances = self.instances.lock().await;
+        match instances.get(workspace_id) {
+            Some(WorkspaceExec::Firecracker(instance))
+                if instance.boot_id == target.generation
+                    && instance.vsock_host_socket == target.uds =>
+            {
+                Ok(())
+            }
+            _ => Err((
+                SupervisorErrorKind::WorkspaceNotFound,
+                format!("workspace {workspace_id} was replaced while its guest connection opened"),
+            )),
         }
     }
 

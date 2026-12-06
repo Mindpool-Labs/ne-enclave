@@ -109,12 +109,15 @@ pub fn load_server_config(
 
     // Use builder_with_provider to bind explicitly to ring, avoiding any
     // dependency on a process-global default provider being installed.
-    let cfg =
-        ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-            .with_safe_default_protocol_versions()
-            .map_err(TlsError::Rustls)?
-            .with_no_client_auth()
-            .with_single_cert(certs, key)?;
+    // rustls >=0.23.48 deprecates the ring provider (no post-quantum key
+    // exchange); ring stays pinned until the musl build can take aws-lc-rs.
+    #[allow(deprecated)]
+    let provider = rustls::crypto::ring::default_provider();
+    let cfg = ServerConfig::builder_with_provider(Arc::new(provider))
+        .with_safe_default_protocol_versions()
+        .map_err(TlsError::Rustls)?
+        .with_no_client_auth()
+        .with_single_cert(certs, key)?;
 
     Ok(Arc::new(cfg))
 }

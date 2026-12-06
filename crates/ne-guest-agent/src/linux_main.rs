@@ -138,6 +138,17 @@ async fn handle_connection(stream: VsockStream, started_at: Instant) -> std::io:
             ));
         }
         let resp = match serde_json::from_str::<GuestRequest>(line.trim_end()) {
+            // A streaming request owns the rest of the connection: events
+            // flow until a terminal event, then the connection closes.
+            Ok(GuestRequest::RunCommandStream(req)) => {
+                return crate::stream::run_command_stream(
+                    req,
+                    &mut reader,
+                    &mut wr,
+                    ne_protocol::guest::MAX_STREAM_OUTPUT_BYTES,
+                )
+                .await;
+            }
             Ok(req) => dispatch(req, started_at).await,
             Err(e) => GuestResponse::Error {
                 kind: GuestErrorKind::InvalidRequest,
@@ -161,6 +172,11 @@ async fn dispatch(req: GuestRequest, started_at: Instant) -> GuestResponse {
         GuestRequest::WriteFile(req) => write_file(req).await,
         GuestRequest::ReadFile(req) => read_file(req).await,
         GuestRequest::ResetIdentity(req) => crate::identity::reset_identity(&req),
+        GuestRequest::RunCommandStream(_) => GuestResponse::Error {
+            kind: GuestErrorKind::InvalidRequest,
+            message: "run_command_stream is served on the connection, not as a unary request"
+                .to_string(),
+        },
         // Future variants require an RFC.
         _ => GuestResponse::Error {
             kind: GuestErrorKind::Internal,

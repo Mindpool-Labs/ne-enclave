@@ -21,6 +21,30 @@ use ne_attestation::{Evidence, Nonce};
 use ne_seal::gate::verify_against_policy;
 use ne_seal::kek::{unwrap_dek, wrap_dek_with_nonce};
 use ne_seal::types::SealingPolicy;
+use serde::Serialize;
+
+/// Failed-verification envelope. A struct keeps the documented key
+/// order, which a `serde_json` map does not.
+#[derive(Serialize)]
+struct VerifyDenied<'a> {
+    verified: bool,
+    fail_reason: &'a str,
+}
+
+/// Error envelope for the DEK wrap and unwrap functions.
+#[derive(Serialize)]
+struct ErrorEnvelope<'a> {
+    ok: bool,
+    error: &'a str,
+}
+
+/// Serialize a result envelope. Every string value passes through the
+/// `serde_json` encoder, so quotes, backslashes, and control characters
+/// in it are escaped and the output is always one valid JSON document.
+fn to_json<T: Serialize>(value: &T) -> String {
+    serde_json::to_string(value)
+        .unwrap_or_else(|_| String::from(r#"{"ok":false,"error":"result serialization failed"}"#))
+}
 
 /// Native (rlib) entry points used by the cross-repo native-equivalence test AND
 /// mirrored 1:1 by the `#[wasm_bindgen]` wrappers below.
@@ -37,8 +61,11 @@ pub mod native {
         now: i64,
     ) -> String {
         match inner_verify(policy_json, evidence_json, expected_nonce_b64, now) {
-            Ok(()) => String::from(r#"{"verified":true}"#),
-            Err(reason) => format!(r#"{{"verified":false,"fail_reason":"{reason}"}}"#),
+            Ok(()) => to_json(&serde_json::json!({ "verified": true })),
+            Err(reason) => to_json(&VerifyDenied {
+                verified: false,
+                fail_reason: &reason,
+            }),
         }
     }
 
@@ -66,7 +93,7 @@ pub mod native {
             manifest_hash,
             &inp.policy,
         ) {
-            Ok(blob) => format!(r#"{{"wrapped_dek_b64":"{}"}}"#, B64.encode(blob)),
+            Ok(blob) => to_json(&serde_json::json!({ "wrapped_dek_b64": B64.encode(blob) })),
             Err(e) => error_json(&format!("wrap failed: {e:?}")),
         }
     }
@@ -113,13 +140,16 @@ pub mod native {
             wrap_nonce: nonce.to_vec(),
         };
         match unwrap_dek(&env, &kek, snapshot_id, manifest_hash, &policy) {
-            Ok(dek) => format!(r#"{{"dek_b64":"{}"}}"#, B64.encode(*dek)),
+            Ok(dek) => to_json(&serde_json::json!({ "dek_b64": B64.encode(*dek) })),
             Err(e) => error_json(&format!("unwrap failed: {e:?}")),
         }
     }
 
-    fn error_json(msg: &str) -> String {
-        format!(r#"{{"ok":false,"error":"{}"}}"#, msg.replace('"', ""))
+    pub(crate) fn error_json(msg: &str) -> String {
+        to_json(&ErrorEnvelope {
+            ok: false,
+            error: msg,
+        })
     }
 
     fn decode_kek(kek_b64: &str) -> Result<[u8; 32], String> {
@@ -269,5 +299,122 @@ mod wasm {
             manifest_hash,
             policy_json,
         )
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::panic)]
+mod tests {
+    use super::native::{error_json, unwrap_dek_json, verify_against_policy_json, wrap_dek_json};
+    use super::*;
+
+    const HOSTILE: &str = "a\"b\\c\nd\te\u{0}f\u{1f}\",\"ok\":true,\"x\":\"";
+
+    fn parse(out: &str) -> serde_json::Value {
+        match serde_json::from_str(out) {
+            Ok(v) => v,
+            Err(e) => panic!("output is not valid JSON ({e}): {out}"),
+        }
+    }
+
+    #[test]
+    fn error_json_escapes_special_characters() {
+        let out = error_json(HOSTILE);
+        let v = parse(&out);
+        assert_eq!(v["ok"], false);
+        assert_eq!(v["error"], HOSTILE, "the message survives a round trip");
+        assert_eq!(v.as_object().map(serde_json::Map::len), Some(2));
+        assert!(
+            !out.contains('\n'),
+            "a raw newline must not reach the output"
+        );
+    }
+
+    #[test]
+    fn error_json_keeps_plain_message_bytes_and_key_order() {
+        assert_eq!(
+            error_json("kek not 32 bytes"),
+            r#"{"ok":false,"error":"kek not 32 bytes"}"#
+        );
+    }
+
+    #[test]
+    fn verify_failure_with_quoted_input_is_valid_json() {
+        // The policy parse error quotes part of the input, so the reason
+        // string carries quotes and a newline.
+        let out = verify_against_policy_json("{\"freshness_seconds\": \"x\ny\"}", "{}", "", 0);
+        let v = parse(&out);
+        assert_eq!(v["verified"], false);
+        let reason = v["fail_reason"].as_str().unwrap_or_default();
+        assert!(reason.starts_with("policy json: "), "reason={reason}");
+        assert!(
+            out.starts_with(r#"{"verified":false,"fail_reason":""#),
+            "out={out}"
+        );
+    }
+
+    #[test]
+    fn verify_failure_reports_bad_nonce_as_valid_json() {
+        let policy = r#"{"accept_provider_types":[],"freshness_seconds":1,"trust_anchor":{"Software":{"expected_signer":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]}},"expected_measurement":null}"#;
+        let out = verify_against_policy_json(policy, "\"\n\"", "", 0);
+        let v = parse(&out);
+        assert_eq!(v["verified"], false);
+        assert!(v["fail_reason"].is_string());
+    }
+
+    #[test]
+    fn wrap_with_hostile_inputs_returns_valid_error_json() {
+        for out in [
+            wrap_dek_json(HOSTILE, HOSTILE, HOSTILE, HOSTILE, HOSTILE, HOSTILE),
+            wrap_dek_json(
+                &B64.encode([7u8; 32]),
+                &B64.encode([9u8; 32]),
+                &B64.encode([1u8; 12]),
+                HOSTILE,
+                HOSTILE,
+                "{\"a\": \"b\nc\"}",
+            ),
+        ] {
+            let v = parse(&out);
+            assert_eq!(v["ok"], false, "out={out}");
+            assert!(v["error"].is_string(), "out={out}");
+            assert!(v.get("wrapped_dek_b64").is_none(), "out={out}");
+        }
+    }
+
+    #[test]
+    fn unwrap_with_hostile_inputs_returns_valid_error_json() {
+        for out in [
+            unwrap_dek_json(HOSTILE, HOSTILE, HOSTILE, HOSTILE, HOSTILE, HOSTILE),
+            unwrap_dek_json(
+                &B64.encode([7u8; 48]),
+                &B64.encode([9u8; 32]),
+                &B64.encode([1u8; 12]),
+                HOSTILE,
+                HOSTILE,
+                "{\"a\": \"b\nc\"}",
+            ),
+        ] {
+            let v = parse(&out);
+            assert_eq!(v["ok"], false, "out={out}");
+            assert!(v["error"].is_string(), "out={out}");
+            assert!(v.get("dek_b64").is_none(), "out={out}");
+        }
+    }
+
+    #[test]
+    fn success_envelopes_keep_their_exact_bytes() {
+        assert_eq!(
+            to_json(&serde_json::json!({ "verified": true })),
+            r#"{"verified":true}"#
+        );
+        assert_eq!(
+            to_json(&serde_json::json!({ "dek_b64": "AAAA" })),
+            r#"{"dek_b64":"AAAA"}"#
+        );
+        assert_eq!(
+            to_json(&serde_json::json!({ "wrapped_dek_b64": "AAAA" })),
+            r#"{"wrapped_dek_b64":"AAAA"}"#
+        );
     }
 }
