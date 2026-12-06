@@ -147,7 +147,7 @@ jobs:
         run: |
           set -euo pipefail
           git clone https://github.com/Mindpool-Labs/OpenShell.git "$RUNNER_TEMP/OpenShell"
-          git -C "$RUNNER_TEMP/OpenShell" checkout --detach 70328542941838612a75b62c3cc365e01594c0c3
+          git -C "$RUNNER_TEMP/OpenShell" checkout --detach bb1b0887d0e86b12a24aac04553e9f68b3f538fe
           cargo build \
             --manifest-path "$RUNNER_TEMP/OpenShell/Cargo.toml" \
             --release \

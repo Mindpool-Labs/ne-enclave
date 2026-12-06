@@ -2262,7 +2262,7 @@ checksum = "c08d65885ee38876c4f86fa503fb49d7b507c2b62552df7c70b2fce627e06381"
 [[package]]
 name = "openshell-pii"
 version = "0.0.0"
-source = "git+https://github.com/Mindpool-Labs/OpenShell.git?rev=70328542941838612a75b62c3cc365e01594c0c3#70328542941838612a75b62c3cc365e01594c0c3"
+source = "git+https://github.com/Mindpool-Labs/OpenShell.git?rev=bb1b0887d0e86b12a24aac04553e9f68b3f538fe#bb1b0887d0e86b12a24aac04553e9f68b3f538fe"
 dependencies = [
  "regex",
  "serde",
@@ -2273,7 +2273,7 @@ dependencies = [
 [[package]]
 name = "openshell-supply-chain"
 version = "0.0.0"
-source = "git+https://github.com/Mindpool-Labs/OpenShell.git?rev=70328542941838612a75b62c3cc365e01594c0c3#70328542941838612a75b62c3cc365e01594c0c3"
+source = "git+https://github.com/Mindpool-Labs/OpenShell.git?rev=bb1b0887d0e86b12a24aac04553e9f68b3f538fe#bb1b0887d0e86b12a24aac04553e9f68b3f538fe"
 dependencies = [
  "reqwest",
  "semver",
@@ -2473,9 +2473,9 @@ dependencies = [
 
 [[package]]
 name = "pkcs1"
-version = "0.8.0"
+version = "0.8.0-rc.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6250dd7321adbe93d12b750aee0ced159fd13e77f625edcdf1cb6f83cd99f650"
+checksum = "986d2e952779af96ea048f160fd9194e1751b4faea78bcf3ceb456efe008088e"
 dependencies = [
  "der 0.8.3",
  "spki 0.8.1",
@@ -3022,7 +3022,7 @@ dependencies = [
  "crypto-bigint 0.7.0-rc.18",
  "crypto-primes",
  "digest 0.11.3",
- "pkcs1 0.8.0",
+ "pkcs1 0.8.0-rc.4",
  "pkcs8 0.11.0-rc.11",
  "rand_core 0.10.0-rc-3",
  "sha2 0.11.3",
@@ -3072,7 +3072,7 @@ dependencies = [
  "p521",
  "pageant",
  "pbkdf2",
- "pkcs1 0.8.0",
+ "pkcs1 0.8.0-rc.4",
  "pkcs5",
  "pkcs8 0.10.2",
  "rand 0.9.5",
