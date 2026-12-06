@@ -22,7 +22,7 @@ path = "src/lib.rs"
 # binary as a subprocess (see `src/openshell.rs`).
 [features]
 default = []
-confidential-cvm = ["dep:russh", "dep:russh-sftp", "dep:async-trait", "dep:pkcs8"]
+confidential-cvm = ["dep:russh", "dep:russh-sftp", "dep:async-trait", "dep:pkcs8", "dep:pkcs1"]
 # Exposes a thin `pub` test-hook around `firecracker::api_put` (otherwise
 # private) so integration tests under `tests/` — which link the crate as an
 # external dependency and can't see `pub(crate)`/`#[cfg(test)]` items — can
@@ -81,6 +81,13 @@ async-trait = { version = "0.1", optional = true }
 # variant (true in 0.11.0-rc.11; the stable 0.11.0 made it a tuple variant,
 # breaking the rsa pre-release). OpenShell's fork builds clean with this pin.
 pkcs8 = { version = "=0.11.0-rc.11", optional = true }
+# Pin pkcs1 to 0.8.0-rc.4: rsa 0.10.0-rc.12 (default `encoding` feature) and
+# russh 0.57 both accept any 0.8.x requirement, so Cargo can select the stable
+# 0.8.0, whose private_key/public_key types take no generic or lifetime
+# parameters. rsa 0.10.0-rc.12 fails E0107 against that release on linux
+# targets (release-build musl). The exact pin keeps `cargo update` from
+# re-selecting 0.8.0.
+pkcs1 = { version = "=0.8.0-rc.4", optional = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
