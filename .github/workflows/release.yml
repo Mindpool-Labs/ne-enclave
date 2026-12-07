@@ -306,12 +306,14 @@ jobs:
           test -c /dev/kvm
           ls -l /dev/kvm
       - name: Install jq and Firecracker
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y jq musl-tools
           arch="$(uname -m)"
-          version="$(curl -fsSL https://api.github.com/repos/firecracker-microvm/firecracker/releases/latest | jq -r .tag_name)"
+          version="$(curl -fsSL -H "Authorization: Bearer ${GH_TOKEN}" -H "Accept: application/vnd.github+json" https://api.github.com/repos/firecracker-microvm/firecracker/releases/latest | jq -r .tag_name)"
           curl -fsSL \
             "https://github.com/firecracker-microvm/firecracker/releases/download/${version}/firecracker-${version}-${arch}.tgz" \
             | sudo tar -xz -C /usr/local --strip-components=1
