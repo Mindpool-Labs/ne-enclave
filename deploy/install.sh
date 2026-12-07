@@ -89,20 +89,18 @@ tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 
 download() {
-  asset="$1"
-  destination="$2"
-  curl -fsSL -o "$destination" "${base}/${asset}"
+  curl -fsSL -o "$2" "${base}/$1"
 }
 
 verify_signature() {
-  asset="$1"
-  path="$2"
-  bundle="$tmp/${asset}${SIGSTORE_SUFFIX}"
+  sig_asset="$1"
+  sig_path="$2"
+  bundle="$tmp/${sig_asset}${SIGSTORE_SUFFIX}"
   if [ ! -f "$bundle" ]; then
-    echo "error: signature bundle is missing for $asset" >&2
+    echo "error: signature bundle is missing for $sig_asset" >&2
     exit 1
   fi
-  cosign verify-blob "$path" \
+  cosign verify-blob "$sig_path" \
     --bundle "$bundle" \
     --certificate-identity-regexp "$COSIGN_IDENTITY_REGEXP" \
     --certificate-oidc-issuer "$COSIGN_ISSUER" \
@@ -110,29 +108,29 @@ verify_signature() {
 }
 
 verify_checksum() {
-  asset="$1"
-  path="$2"
+  chk_asset="$1"
+  chk_path="$2"
   expected="$(
-    awk -v asset="$asset" '
+    awk -v asset="$chk_asset" '
       $2 == asset || $2 == "*" asset { print $1; found = 1; exit }
       END { if (!found) exit 1 }
     ' "$tmp/$CHECKSUMS_ASSET"
   )" || {
-    echo "error: $asset is missing from $CHECKSUMS_ASSET" >&2
+    echo "error: $chk_asset is missing from $CHECKSUMS_ASSET" >&2
     exit 1
   }
-  actual="$(sha256sum "$path" | awk '{print $1}')"
+  actual="$(sha256sum "$chk_path" | awk '{print $1}')"
   if [ "$expected" != "$actual" ]; then
-    echo "error: checksum mismatch for $asset (expected $expected, got $actual)" >&2
+    echo "error: checksum mismatch for $chk_asset (expected $expected, got $actual)" >&2
     exit 1
   fi
 }
 
 verify_manifest_digest() {
-  asset="$1"
-  path="$2"
+  mf_asset="$1"
+  mf_path="$2"
   key="$(
-    jq -er --arg asset "$asset" '
+    jq -er --arg asset "$mf_asset" '
       .assets
       | to_entries[]
       | select(.value == $asset)
@@ -145,9 +143,9 @@ verify_manifest_digest() {
       | select(type == "string" and test("^[0-9a-f]{64}$"))
     ' "$tmp/$MANIFEST_ASSET"
   )"
-  actual="$(sha256sum "$path" | awk '{print $1}')"
+  actual="$(sha256sum "$mf_path" | awk '{print $1}')"
   if [ "$expected" != "$actual" ]; then
-    echo "error: resolved manifest digest mismatch for $asset" >&2
+    echo "error: resolved manifest digest mismatch for $mf_asset" >&2
     exit 1
   fi
 }
