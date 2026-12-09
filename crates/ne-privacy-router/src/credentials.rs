@@ -170,6 +170,35 @@ impl CredentialRule {
             Err(CredentialDenial::HostNotAllowed)
         }
     }
+
+    /// Verify that this credential rule strictly requires TLS and only targets
+    /// `(host, port)` destinations explicitly present in `allowed_https_origins`.
+    pub(crate) fn validate_for_browser_origins(
+        &self,
+        allowed_https_origins: &[(String, u16)],
+    ) -> Result<(), &'static str> {
+        if !self.require_tls {
+            return Err("credential rule for browser workspace must set require_tls = true");
+        }
+        if self.allowed.is_empty() {
+            return Err("credential rule has no allowed destinations");
+        }
+        for entry in &self.allowed {
+            if entry.scheme == EntryScheme::Http {
+                return Err("credential rule must not permit cleartext http:// destinations");
+            }
+            let port = entry.port.unwrap_or(TLS_DEFAULT_PORT);
+            if !allowed_https_origins
+                .iter()
+                .any(|(h, p)| h == &entry.host && *p == port)
+            {
+                return Err(
+                    "credential rule destination is outside browser workspace allowed_origins",
+                );
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Where the secret for a rule is read from. Exactly one field is set.
