@@ -32,6 +32,7 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used, clippy::panic))]
 
+pub mod browser_policy;
 pub mod credentials;
 pub mod host;
 pub mod policy_loader;
