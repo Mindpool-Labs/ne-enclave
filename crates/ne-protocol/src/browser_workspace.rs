@@ -986,9 +986,9 @@ mod tests {
         );
 
         // Clock rollback fails closed even with a fresh jti.
-        let mut p2 = payload;
-        p2.jti = "jti_unique_002".to_owned();
-        let signed2 = sign_descriptor(&signing_key, &p2);
+        let mut next_payload = payload;
+        next_payload.jti = "jti_unique_002".to_owned();
+        let signed2 = sign_descriptor(&signing_key, &next_payload);
         let mut rolled_back_ctx = ctx;
         rolled_back_ctx.now_unix = 1_800_000_005;
         assert_eq!(
