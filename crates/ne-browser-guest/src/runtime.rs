@@ -423,7 +423,7 @@ mod tests {
         let (client1, server1) = tokio::io::duplex(8192);
         let srv1 = tokio::spawn(serve_viewport_stream(server1, Arc::clone(&state)));
 
-        let (r1, mut w1) = tokio::io::split(client1);
+        let (reader1, mut w1) = tokio::io::split(client1);
         let start1 = ViewportRelayFrameV2::TakeoverStarted {
             protocol_version: VIEWPORT_RELAY_PROTOCOL_VERSION_V2,
             takeover_request_id: "req-1".to_owned(),
@@ -465,7 +465,7 @@ mod tests {
         // Closing older stream 1 MUST NOT clear stream 2's active takeover lease!
         w1.shutdown().await.expect("shutdown 1");
         drop(w1);
-        drop(r1);
+        drop(reader1);
         srv1.await.expect("join 1").expect("clean eof 1");
         assert!(
             state
