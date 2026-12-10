@@ -14,7 +14,7 @@ use anyhow::{Context, Result};
 
 use crate::audit::AuditLog;
 use crate::command::Dispatcher;
-use crate::ipc::{IpcServer, PeerAuth};
+use crate::ipc::{IpcServer, PeerAuth, SocketRole};
 use crate::workspace::{WorkspaceManager, WorkspaceManagerConfig};
 
 #[cfg(unix)]
@@ -160,6 +160,14 @@ pub struct SupervisorConfig {
     pub ingress_tls_cert: Option<PathBuf>,
     /// Path to the ingress TLS private key (PEM).
     pub ingress_tls_key: Option<PathBuf>,
+    /// Optional role-separated browser tool socket (`/run/ne-supervisor/tool.sock`, port 54 + `SetTakeoverLease` only).
+    pub browser_tool_socket: Option<PathBuf>,
+    /// Expected UID of `task-runtime` (`ne-runtime`) for `browser_tool_socket`. Required outside `dev_mode`.
+    pub browser_tool_peer_uid: Option<u32>,
+    /// Optional role-separated browser viewport socket (`/run/ne-supervisor/viewport.sock`, port 53 only).
+    pub browser_viewport_socket: Option<PathBuf>,
+    /// Expected UID of the customer-VPC relay (`ne-relay`) for `browser_viewport_socket`. Required outside `dev_mode`.
+    pub browser_viewport_peer_uid: Option<u32>,
 }
 
 impl SupervisorConfig {
@@ -172,6 +180,36 @@ impl SupervisorConfig {
             (false, None) => anyhow::bail!(
                 "refusing to start: production mode requires --expected-peer-uid; pass \
                  --dev-mode for local development"
+            ),
+        }
+    }
+
+    /// Resolve peer-auth for the role-separated browser tool socket (fail closed if socket is
+    /// set in production mode without `--browser-tool-peer-uid`).
+    pub fn resolve_browser_tool_auth(&self) -> Result<Option<PeerAuth>> {
+        if self.browser_tool_socket.is_none() {
+            return Ok(None);
+        }
+        match (self.dev_mode, self.browser_tool_peer_uid) {
+            (true, _) => Ok(Some(PeerAuth::DevDisabled)),
+            (false, Some(uid)) => Ok(Some(PeerAuth::RequireUid(uid))),
+            (false, None) => anyhow::bail!(
+                "refusing to start: --browser-tool-socket requires --browser-tool-peer-uid outside --dev-mode"
+            ),
+        }
+    }
+
+    /// Resolve peer-auth for the role-separated browser viewport socket (fail closed if socket is
+    /// set in production mode without `--browser-viewport-peer-uid`).
+    pub fn resolve_browser_viewport_auth(&self) -> Result<Option<PeerAuth>> {
+        if self.browser_viewport_socket.is_none() {
+            return Ok(None);
+        }
+        match (self.dev_mode, self.browser_viewport_peer_uid) {
+            (true, _) => Ok(Some(PeerAuth::DevDisabled)),
+            (false, Some(uid)) => Ok(Some(PeerAuth::RequireUid(uid))),
+            (false, None) => anyhow::bail!(
+                "refusing to start: --browser-viewport-socket requires --browser-viewport-peer-uid outside --dev-mode"
             ),
         }
     }
@@ -229,6 +267,8 @@ pub async fn serve(cfg: SupervisorConfig) -> Result<()> {
     );
 
     let auth = cfg.resolve_auth()?;
+    let browser_tool_auth = cfg.resolve_browser_tool_auth()?;
+    let browser_viewport_auth = cfg.resolve_browser_viewport_auth()?;
 
     crate::attestation_factory::validate_legacy_confidential_switch(
         std::env::var_os("NE_CONFIDENTIAL_MODE").as_deref(),
@@ -407,6 +447,42 @@ pub async fn serve(cfg: SupervisorConfig) -> Result<()> {
         .await
         .context("binding supervisor IPC socket")?;
 
+    let browser_tool_task: Option<tokio::task::JoinHandle<()>> =
+        if let (Some(sock), Some(role_auth)) =
+            (cfg.browser_tool_socket.as_ref(), browser_tool_auth)
+        {
+            let tool_server =
+                IpcServer::bind_with_role(sock, role_auth, SocketRole::BrowserTool)
+                    .await
+                    .context("binding browser tool IPC socket")?;
+            let disp = Arc::clone(&dispatcher);
+            Some(tokio::spawn(async move {
+                if let Err(e) = tool_server.serve(disp).await {
+                    tracing::error!(error = %e, "browser tool IPC server terminated");
+                }
+            }))
+        } else {
+            None
+        };
+
+    let browser_viewport_task: Option<tokio::task::JoinHandle<()>> =
+        if let (Some(sock), Some(role_auth)) =
+            (cfg.browser_viewport_socket.as_ref(), browser_viewport_auth)
+        {
+            let viewport_server =
+                IpcServer::bind_with_role(sock, role_auth, SocketRole::BrowserViewport)
+                    .await
+                    .context("binding browser viewport IPC socket")?;
+            let disp = Arc::clone(&dispatcher);
+            Some(tokio::spawn(async move {
+                if let Err(e) = viewport_server.serve(disp).await {
+                    tracing::error!(error = %e, "browser viewport IPC server terminated");
+                }
+            }))
+        } else {
+            None
+        };
+
     // Socket is bound + listening: tell systemd (Type=notify) we're ready.
     // Best-effort: outside a notify-socket environment this is a no-op.
     if let Err(e) = sd_notify::notify(false, &[sd_notify::NotifyState::Ready]) {
@@ -433,17 +509,32 @@ pub async fn serve(cfg: SupervisorConfig) -> Result<()> {
         // Refill is woken by `close_lifecycle`; after all tracked work and
         // cleanup finish, idle pool members are explicitly reaped.
         workspaces.shutdown_lifecycle().await;
-        // Abort the ingress edge on shutdown (it loops forever until cancelled).
+        // Abort the ingress edge and role-separated browser IPC sockets on shutdown.
         if let Some(t) = ingress_task {
+            t.abort();
+        }
+        if let Some(t) = browser_tool_task {
+            t.abort();
+        }
+        if let Some(t) = browser_viewport_task {
             t.abort();
         }
         server_result.context("supervisor IPC server terminated with error")?;
     }
     #[cfg(not(target_os = "linux"))]
-    server
-        .serve(dispatcher)
-        .await
-        .context("supervisor IPC server terminated with error")?;
+    {
+        let res = server
+            .serve(dispatcher)
+            .await
+            .context("supervisor IPC server terminated with error");
+        if let Some(t) = browser_tool_task {
+            t.abort();
+        }
+        if let Some(t) = browser_viewport_task {
+            t.abort();
+        }
+        res?;
+    }
     Ok(())
 }
 
@@ -485,7 +576,33 @@ mod tests {
             ingress_max_connections: 1024,
             ingress_tls_cert: None,
             ingress_tls_key: None,
+            browser_tool_socket: None,
+            browser_tool_peer_uid: None,
+            browser_viewport_socket: None,
+            browser_viewport_peer_uid: None,
         }
+    }
+
+    #[test]
+    fn browser_sockets_fail_closed_without_peer_uid_in_prod() {
+        let mut c = base();
+        c.browser_tool_socket = Some("/run/ne-supervisor/tool.sock".into());
+        assert!(c.resolve_browser_tool_auth().is_err());
+
+        c.browser_tool_peer_uid = Some(5001);
+        assert!(matches!(
+            c.resolve_browser_tool_auth().unwrap(),
+            Some(PeerAuth::RequireUid(5001))
+        ));
+
+        c.browser_viewport_socket = Some("/run/ne-supervisor/viewport.sock".into());
+        assert!(c.resolve_browser_viewport_auth().is_err());
+
+        c.browser_viewport_peer_uid = Some(5002);
+        assert!(matches!(
+            c.resolve_browser_viewport_auth().unwrap(),
+            Some(PeerAuth::RequireUid(5002))
+        ));
     }
 
     #[test]

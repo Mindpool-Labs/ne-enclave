@@ -63,6 +63,11 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_rustls::TlsAcceptor;
 use tracing::{debug, info, warn};
 
+use crate::browser_ctrl::BrowserProxyRuntime;
+use crate::browser_gate::{
+    IncomingMutationRequest, reject_protocol_upgrades, validate_options_preflight,
+    validate_unattended_read, verify_connect_host_match,
+};
 use crate::credentials::{Channel, CredentialGate, CredentialOutcome, CredentialRule};
 use crate::host::{self, Authority};
 use crate::supply_chain::{
@@ -220,6 +225,7 @@ pub struct ProxyState {
     credentials: CredentialGate,
     supply_chain: Option<SupplyChainGate>,
     mitm: Option<TlsMitm>,
+    browser_runtime: Option<Arc<BrowserProxyRuntime>>,
     #[cfg(test)]
     recorded_decisions: std::sync::Mutex<Vec<Decision>>,
     #[cfg(test)]
@@ -245,6 +251,7 @@ impl ProxyState {
             credentials: CredentialGate::default(),
             supply_chain: None,
             mitm: None,
+            browser_runtime: None,
             #[cfg(test)]
             recorded_decisions: std::sync::Mutex::new(Vec::new()),
             #[cfg(test)]
@@ -306,6 +313,14 @@ impl ProxyState {
 
     fn with_mitm(mut self, ca: Arc<EphemeralCa>, client: HttpsClient) -> Self {
         self.mitm = Some(TlsMitm { ca, client });
+        self
+    }
+
+    /// Attach the Wave E1 browser egress gate runtime (enforces HTTPS-only, protocol-upgrade
+    /// ban, closed read-route schemas, and exact held-request capture-then-approve mutations).
+    #[must_use]
+    pub fn with_browser_runtime(mut self, runtime: Arc<BrowserProxyRuntime>) -> Self {
+        self.browser_runtime = Some(runtime);
         self
     }
 
@@ -515,6 +530,7 @@ where
     let method_str = method.as_str().to_string();
     // Audit and logs use the path only. The query can carry secrets.
     let path = req.uri().path().to_string();
+    let raw_query = req.uri().query().unwrap_or("").to_string();
     // The upstream request keeps the query so the upstream sees the target.
     let target = req
         .uri()
@@ -582,7 +598,7 @@ where
         scan_body(&state.engine, &body_bytes)
     };
 
-    let (pii_decision, forwarded_body) = match outcome {
+    let (pii_decision, mut forwarded_body) = match outcome {
         ScanOutcome::Passthrough => (Decision::Allowed { detection_count: 0 }, body_bytes),
         ScanOutcome::Audited { count } => {
             info!(host = %host, pii_action = "audit", detections = count, "PII audited");
@@ -644,6 +660,219 @@ where
             }
             RegistryOutcome::Allowed => {}
         }
+    }
+
+    if let Some(browser_runtime) = state.browser_runtime.as_ref() {
+        let Transport::Tunnel(ref tunnel) = transport else {
+            warn!(host = %host, "cleartext HTTP rejected when browser egress gate is enabled");
+            state.record_decision(
+                &host,
+                &path,
+                &method_str,
+                Decision::Blocked { detection_count: 0 },
+            );
+            return error_response(StatusCode::FORBIDDEN, "https:// only when browser gate is enabled");
+        };
+        let Some(header_pairs) = headers_to_pairs(&headers) else {
+            state.record_decision(
+                &host,
+                &path,
+                &method_str,
+                Decision::Blocked { detection_count: 0 },
+            );
+            return error_response(StatusCode::BAD_REQUEST, "non-UTF-8 request header rejected");
+        };
+        if reject_protocol_upgrades(&header_pairs).is_err() {
+            state.record_decision(
+                &host,
+                &path,
+                &method_str,
+                Decision::Blocked { detection_count: 0 },
+            );
+            return error_response(StatusCode::FORBIDDEN, "protocol upgrade denied fail-closed");
+        }
+        if verify_connect_host_match(&tunnel.host, tunnel.port, &host).is_err() {
+            state.record_decision(
+                &host,
+                &path,
+                &method_str,
+                Decision::Blocked { detection_count: 0 },
+            );
+            return error_response(StatusCode::MISDIRECTED_REQUEST, MISDIRECTED_REJECTED);
+        }
+        let canonical_origin = canonical_https_origin(tunnel);
+        let sanitized_pairs = match method {
+            Method::OPTIONS => {
+                if let Ok(sanitized) = validate_options_preflight(
+                    &canonical_origin,
+                    &path,
+                    &header_pairs,
+                    forwarded_body.len(),
+                    browser_runtime.read_routes(),
+                ) {
+                    sanitized
+                } else {
+                    state.record_decision(
+                        &host,
+                        &path,
+                        &method_str,
+                        Decision::Blocked { detection_count: 0 },
+                    );
+                    return error_response(StatusCode::FORBIDDEN, "OPTIONS preflight denied");
+                }
+            }
+            Method::GET | Method::HEAD => {
+                if let Ok(sanitized) = validate_unattended_read(
+                    method.as_str(),
+                    &canonical_origin,
+                    &path,
+                    &raw_query,
+                    &header_pairs,
+                    forwarded_body.len(),
+                    browser_runtime.read_routes(),
+                ) {
+                    sanitized
+                } else {
+                    state.record_decision(
+                        &host,
+                        &path,
+                        &method_str,
+                        Decision::Blocked { detection_count: 0 },
+                    );
+                    return error_response(StatusCode::FORBIDDEN, "closed read route denied");
+                }
+            }
+            Method::POST | Method::PUT | Method::PATCH | Method::DELETE => {
+                // Determine matching host credential rule(s) BEFORE capture so
+                // `selected_credential_id` is cryptographically bound into the V1 commitment.
+                let mut cred_preview = headers.clone();
+                let pre_selected_cred: Option<String> = match state.credentials.apply(
+                    &authority,
+                    transport.channel(),
+                    &mut cred_preview,
+                ) {
+                    CredentialOutcome::NoMatch => None,
+                    CredentialOutcome::Rewritten { mut rules } => {
+                        rules.sort();
+                        Some(rules.join(","))
+                    }
+                    CredentialOutcome::Denied { rule, reason } => {
+                        warn!(
+                            host = %host,
+                            rule = %rule,
+                            reason = reason.reason(),
+                            "credential rewrite refused prior to mutation capture"
+                        );
+                        state.record_decision(
+                            &host,
+                            &path,
+                            &method_str,
+                            Decision::Blocked { detection_count: 0 },
+                        );
+                        return credential_blocked_response();
+                    }
+                };
+
+                let now_unix = now_ms() / 1000;
+                let incoming = IncomingMutationRequest {
+                    method: method.as_str(),
+                    canonical_origin: &canonical_origin,
+                    raw_path: &path,
+                    raw_query: &raw_query,
+                    headers: &header_pairs,
+                    body: &forwarded_body,
+                    selected_credential_id: pre_selected_cred.as_deref(),
+                    now_unix,
+                };
+                let Ok(held) = browser_runtime.capture_and_await_release(&incoming).await else {
+                    state.record_decision(
+                        &host,
+                        &path,
+                        &method_str,
+                        Decision::Blocked { detection_count: 0 },
+                    );
+                    return error_response(StatusCode::FORBIDDEN, "mutation denied");
+                };
+                forwarded_body = Bytes::from(held.body().to_vec());
+                // Verify post-release credential selection matches the exact
+                // `selected_credential_id` bound into the approved V1 commitment.
+                let Some(mut rebuilt) = pairs_to_header_map(held.sanitized_headers()) else {
+                    state.record_decision(
+                        &host,
+                        &path,
+                        &method_str,
+                        Decision::Blocked { detection_count: 0 },
+                    );
+                    return error_response(StatusCode::BAD_REQUEST, "invalid sanitized header");
+                };
+                let post_cred: Option<String> = match state.credentials.apply(
+                    &authority,
+                    transport.channel(),
+                    &mut rebuilt,
+                ) {
+                    CredentialOutcome::NoMatch => None,
+                    CredentialOutcome::Rewritten { mut rules } => {
+                        rules.sort();
+                        Some(rules.join(","))
+                    }
+                    CredentialOutcome::Denied { .. } => {
+                        state.record_decision(
+                            &host,
+                            &path,
+                            &method_str,
+                            Decision::Blocked { detection_count: 0 },
+                        );
+                        return credential_blocked_response();
+                    }
+                };
+                if post_cred.as_deref() != held.selected_credential_id() {
+                    warn!(
+                        host = %host,
+                        "post-release credential selection diverged from committed credential_id"
+                    );
+                    state.record_decision(
+                        &host,
+                        &path,
+                        &method_str,
+                        Decision::Blocked { detection_count: 0 },
+                    );
+                    return credential_blocked_response();
+                }
+                headers = rebuilt;
+                // Skip the trailing credential rewrite since it was already verified
+                // and applied atomically against the committed `selected_credential_id`.
+                state.record_decision(&host, &path, &method_str, pii_decision);
+                return forward(
+                    &state,
+                    &transport,
+                    method,
+                    &host,
+                    &target,
+                    &headers,
+                    forwarded_body,
+                )
+                .await;
+            }
+            _ => {
+                state.record_decision(
+                    &host,
+                    &path,
+                    &method_str,
+                    Decision::Blocked { detection_count: 0 },
+                );
+                return error_response(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
+            }
+        };
+        let Some(rebuilt) = pairs_to_header_map(&sanitized_pairs) else {
+            state.record_decision(
+                &host,
+                &path,
+                &method_str,
+                Decision::Blocked { detection_count: 0 },
+            );
+            return error_response(StatusCode::BAD_REQUEST, "invalid sanitized header");
+        };
+        headers = rebuilt;
     }
 
     match state
@@ -773,6 +1002,19 @@ fn handle_connect<B>(state: Arc<ProxyState>, req: Request<B>) -> Response<Full<B
             return error_response(StatusCode::BAD_REQUEST, message);
         }
     };
+    if state.browser_runtime.is_some() {
+        let canonical_origin = canonical_https_origin(&tunnel);
+        if !ne_protocol::browser_workspace::is_valid_https_origin(&canonical_origin) {
+            warn!(origin = %canonical_origin, "CONNECT target rejected by browser origin policy");
+            state.record_decision(
+                &authority_label(&tunnel),
+                "",
+                CONNECT_METHOD,
+                Decision::Blocked { detection_count: 0 },
+            );
+            return error_response(StatusCode::FORBIDDEN, "CONNECT target origin denied");
+        }
+    }
     info!(host = %tunnel.host, port = tunnel.port, "CONNECT accepted; terminating TLS");
     let slot = req.extensions().get::<ConnectionSlot>().cloned();
     let on_upgrade = hyper::upgrade::on(req);
@@ -913,6 +1155,34 @@ fn sni_matches(server_name: Option<&str>, host: &str) -> bool {
 /// `host:port` text for one authority, used in audit lines.
 fn authority_label(authority: &Authority) -> String {
     format!("{}:{}", authority.host, authority.port)
+}
+
+/// Canonical `https://` origin string for a CONNECT tunnel authority (eliding default port 443).
+fn canonical_https_origin(authority: &Authority) -> String {
+    if authority.port == host::TLS_DEFAULT_PORT {
+        format!("https://{}", authority.host)
+    } else {
+        format!("https://{}:{}", authority.host, authority.port)
+    }
+}
+
+fn headers_to_pairs(headers: &http::HeaderMap) -> Option<Vec<(String, String)>> {
+    let mut out = Vec::with_capacity(headers.len());
+    for (name, value) in headers {
+        let val = value.to_str().ok()?;
+        out.push((name.as_str().to_owned(), val.to_owned()));
+    }
+    Some(out)
+}
+
+fn pairs_to_header_map(pairs: &[(String, String)]) -> Option<http::HeaderMap> {
+    let mut map = http::HeaderMap::with_capacity(pairs.len());
+    for (name, value) in pairs {
+        let header_name = HeaderName::from_bytes(name.as_bytes()).ok()?;
+        let header_value = http::HeaderValue::from_str(value).ok()?;
+        map.append(header_name, header_value);
+    }
+    Some(map)
 }
 
 /// The CONNECT target for an audit line. Empty unless it parses.

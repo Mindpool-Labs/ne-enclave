@@ -268,6 +268,18 @@ pub struct ServeSupervisorArgs {
     /// Path to the ingress TLS private key (PEM).
     #[arg(long, env = "NE_INGRESS_TLS_KEY")]
     pub ingress_tls_key: Option<PathBuf>,
+    /// Optional role-separated browser tool socket (`/run/ne-supervisor/tool.sock`).
+    #[arg(long, env = "NE_BROWSER_TOOL_SOCKET")]
+    pub browser_tool_socket: Option<PathBuf>,
+    /// Expected UID of `task-runtime` (`ne-runtime`) on `--browser-tool-socket`.
+    #[arg(long, env = "NE_BROWSER_TOOL_PEER_UID")]
+    pub browser_tool_peer_uid: Option<u32>,
+    /// Optional role-separated browser viewport socket (`/run/ne-supervisor/viewport.sock`).
+    #[arg(long, env = "NE_BROWSER_VIEWPORT_SOCKET")]
+    pub browser_viewport_socket: Option<PathBuf>,
+    /// Expected UID of the VPC relay (`ne-relay`) on `--browser-viewport-socket`.
+    #[arg(long, env = "NE_BROWSER_VIEWPORT_PEER_UID")]
+    pub browser_viewport_peer_uid: Option<u32>,
 }
 
 #[derive(Debug, Parser)]

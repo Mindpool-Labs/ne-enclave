@@ -1048,6 +1048,56 @@ impl BrowserMutationGate {
         }
         Ok(held)
     }
+
+    /// Return the proxy-derived approval summary for a currently held `capture_id`.
+    #[must_use]
+    pub fn get_approval_summary(
+        &self,
+        capture_id: &str,
+        now_unix: u64,
+    ) -> Option<ProxyDerivedApprovalSummary> {
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        guard
+            .held_captures
+            .retain(|_, held| held.expires_at_unix > now_unix);
+        guard
+            .held_captures
+            .get(capture_id)
+            .map(|held| held.summary.clone())
+    }
+
+    /// Explicitly deny and drop a held capture (returns `true` if one was removed).
+    #[must_use]
+    pub fn deny_capture(&self, capture_id: &str) -> bool {
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.held_captures.remove(capture_id).is_some()
+    }
+
+    /// Cancel a registered mutation intent by `intent_id` (returns `true` if removed).
+    #[must_use]
+    pub fn cancel_intent(&self, intent_id: &str) -> bool {
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.active_intents.remove(intent_id).is_some()
+    }
+
+    /// Purge expired intents and held captures, returning the removed expired `capture_id`s.
+    #[must_use]
+    pub fn purge_expired(&self, now_unix: u64) -> Vec<String> {
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        guard
+            .active_intents
+            .retain(|_, intent| intent.expires_at_unix > now_unix);
+        let expired: Vec<String> = guard
+            .held_captures
+            .iter()
+            .filter(|(_, held)| held.expires_at_unix <= now_unix)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in &expired {
+            guard.held_captures.remove(id);
+        }
+        expired
+    }
 }
 
 /// Closed exact set comparison between extracted keys and `expected_keys` (including empty set).

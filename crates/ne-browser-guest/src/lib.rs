@@ -18,6 +18,7 @@
 pub mod cdp;
 pub mod chromium;
 pub mod policy;
+pub mod runtime;
 
 use ne_protocol::browser_tool::{BrowserToolRequest, BrowserToolResponse};
 use ne_protocol::browser_workspace::ViewportRelayFrameV2;
