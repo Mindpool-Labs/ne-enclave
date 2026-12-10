@@ -66,6 +66,10 @@ serde_yaml = "0.9"
 # JSON encoder for the per-decision audit lines the supervisor relays
 # into the signed chain. Workspace-pinned version.
 serde_json = { workspace = true }
+ne-protocol = { path = "../ne-protocol" }
+sha2 = { workspace = true }
+hex = { workspace = true }
+rand = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true }

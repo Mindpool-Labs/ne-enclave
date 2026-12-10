@@ -220,6 +220,7 @@ fn channel_request(guest_port: u32) -> SupervisorRequest {
     SupervisorRequest::OpenVsockChannel(OpenVsockChannelRequest {
         workspace_id: WS.into(),
         guest_port,
+        lease_token: None,
     })
 }
 

@@ -105,6 +105,10 @@ pub enum SupervisorRequest {
     /// in both directions until either side closes. Needs a guest vsock
     /// device.
     OpenVsockChannel(OpenVsockChannelRequest),
+    /// Push or revoke an active human takeover lease for a browser workspace.
+    /// Accepted only on the runtime tool control socket; drives supervisor-injected
+    /// `TakeoverStarted` / `TakeoverEnded` frames on port `53`.
+    SetTakeoverLease(SetTakeoverLeaseRequest),
 }
 
 impl SupervisorRequest {
@@ -117,9 +121,10 @@ impl SupervisorRequest {
         match self {
             Self::CreateWorkspace(_) => Some(Op::Create),
             Self::Terminate(_) => Some(Op::Destroy),
-            Self::RunCommand(_) | Self::RunCommandStream(_) | Self::OpenVsockChannel(_) => {
-                Some(Op::Execute)
-            }
+            Self::RunCommand(_)
+            | Self::RunCommandStream(_)
+            | Self::OpenVsockChannel(_)
+            | Self::SetTakeoverLease(_) => Some(Op::Execute),
             Self::WriteFile(_) => Some(Op::WriteFile),
             Self::ReadFile(_) => Some(Op::ReadFile),
             Self::PauseWorkspace(_) => Some(Op::Pause),
@@ -183,6 +188,32 @@ pub struct OpenVsockChannelRequest {
     /// guest agent port, which only accepts the typed, audited guest
     /// protocol.
     pub guest_port: u32,
+    /// Optional runtime-signed takeover lease token required on the viewport socket
+    /// when opening [`crate::browser_workspace::BROWSER_VIEWPORT_VSOCK_PORT`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_token: Option<crate::browser_workspace::TakeoverLeaseToken>,
+}
+
+/// Control request pushing or revoking an active human takeover lease for a workspace
+/// ([`SupervisorRequest::SetTakeoverLease`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetTakeoverLeaseRequest {
+    /// Target live enclave workspace identifier.
+    pub workspace_id: String,
+    /// Work unit identifier bound to this lease.
+    pub unit_id: String,
+    /// Correlation identifier of the takeover request.
+    pub takeover_request_id: String,
+    /// Single-use takeover descriptor `jti`.
+    pub jti: String,
+    /// Lease expiry Unix timestamp (seconds).
+    pub exp_unix: u64,
+    /// Fresh lease-scoped 128-bit secret forwarded to the guest in `TakeoverStarted` when `active` is `true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub human_intent_secret: Option<String>,
+    /// `true` to activate or refresh the lease; `false` to revoke and end takeover immediately.
+    pub active: bool,
 }
 
 /// One NDJSON line of a [`SupervisorRequest::RunCommandStream`] reply.
@@ -884,6 +915,13 @@ pub enum SupervisorResponse {
     AttestationEvidenceIssued {
         /// The signed evidence envelope.
         evidence: ne_attestation::Evidence,
+    },
+    /// Reply to a successful [`SupervisorRequest::SetTakeoverLease`].
+    TakeoverLeaseUpdated {
+        /// Echoes the target `workspace_id`.
+        workspace_id: String,
+        /// Whether a takeover lease is now active for this workspace.
+        active: bool,
     },
     /// Any failure path. Callers branch on `kind`, not on `message`.
     Error {
@@ -1605,6 +1643,7 @@ mod tests {
         let req = SupervisorRequest::OpenVsockChannel(OpenVsockChannelRequest {
             workspace_id: "wks-v-1".into(),
             guest_port: 1024,
+            lease_token: None,
         });
         let json = serde_json::to_string(&req).expect("serialize");
         assert_eq!(
@@ -1643,6 +1682,7 @@ mod tests {
         let channel = SupervisorRequest::OpenVsockChannel(OpenVsockChannelRequest {
             workspace_id: "w".into(),
             guest_port: 1024,
+            lease_token: None,
         });
         let stream = SupervisorRequest::RunCommandStream(RunCommandRequest {
             workspace_id: "w".into(),

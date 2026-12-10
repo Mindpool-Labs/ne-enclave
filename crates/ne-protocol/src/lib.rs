@@ -12,6 +12,7 @@
 
 pub mod attestation;
 pub mod audit;
+pub mod browser_tool;
 pub mod browser_workspace;
 pub mod fleet;
 pub mod guest;

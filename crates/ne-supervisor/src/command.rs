@@ -13,20 +13,112 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
 use ne_protocol::audit::EventType;
+use ne_protocol::browser_tool::BROWSER_TOOL_VSOCK_PORT;
+use ne_protocol::browser_workspace::BROWSER_VIEWPORT_VSOCK_PORT;
 use ne_protocol::guest::DEFAULT_GUEST_AGENT_VSOCK_PORT;
 use ne_protocol::supervisor::{
-    OpenVsockChannelRequest, RunCommandRequest, SupervisorErrorKind, SupervisorRequest,
-    SupervisorResponse, SupervisorStreamEvent, VsockChannelFrame,
+    OpenVsockChannelRequest, RunCommandRequest, SetTakeoverLeaseRequest, SupervisorErrorKind,
+    SupervisorRequest, SupervisorResponse, SupervisorStreamEvent, VsockChannelFrame,
 };
 use serde::Serialize;
 use tokio::io::{AsyncBufRead, AsyncWrite};
+use tokio::sync::watch;
 use tracing::{error, info, warn};
 
 use crate::audit::AuditLog;
+use crate::ipc::SocketRole;
 use crate::stream::{
     ExecStreamEnd, StreamLimits, VSOCK_HANDSHAKE_TIMEOUT, VsockConnection, write_line_within,
 };
 use crate::workspace::{GuestVsockTarget, WorkspaceManager};
+
+/// Active human takeover lease state pushed by the local task runtime via `SetTakeoverLease`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveTakeoverLease {
+    /// Work unit identifier bound to the active lease.
+    pub unit_id: String,
+    /// Correlation identifier of the takeover request.
+    pub takeover_request_id: String,
+    /// Single-use takeover descriptor `jti`.
+    pub jti: String,
+    /// Lease expiry Unix timestamp (seconds).
+    pub exp_unix: u64,
+    /// Lease-scoped 128-bit secret forwarded to the guest in `TakeoverStarted`.
+    pub human_intent_secret: String,
+}
+
+#[derive(Debug, Default)]
+struct TakeoverLeaseRegistry {
+    channels: Mutex<HashMap<String, watch::Sender<Option<ActiveTakeoverLease>>>>,
+}
+
+impl TakeoverLeaseRegistry {
+    fn set(&self, workspace_id: &str, lease: Option<ActiveTakeoverLease>) {
+        let mut map = self
+            .channels
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(tx) = map.get(workspace_id) {
+            // `send_replace` updates stored value unconditionally even with zero active receivers.
+            let _ = tx.send_replace(lease);
+        } else {
+            let (tx, _rx) = watch::channel(lease);
+            map.insert(workspace_id.to_owned(), tx);
+        }
+    }
+
+    fn revoke_if_jti(&self, workspace_id: &str, expected_jti: &str) -> bool {
+        let map = self
+            .channels
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(tx) = map.get(workspace_id) {
+            let should_clear = tx
+                .borrow()
+                .as_ref()
+                .is_some_and(|cur| cur.jti == expected_jti);
+            if should_clear {
+                let _ = tx.send_replace(None);
+            }
+            return tx.borrow().is_some();
+        }
+        false
+    }
+
+    fn current(&self, workspace_id: &str) -> Option<ActiveTakeoverLease> {
+        let map = self
+            .channels
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        map.get(workspace_id).and_then(|tx| tx.borrow().clone())
+    }
+
+    fn subscribe(&self, workspace_id: &str) -> watch::Receiver<Option<ActiveTakeoverLease>> {
+        let mut map = self
+            .channels
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        map.entry(workspace_id.to_owned())
+            .or_insert_with(|| watch::channel(None).0)
+            .subscribe()
+    }
+
+    fn clear(&self, workspace_id: &str) {
+        let mut map = self
+            .channels
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(tx) = map.remove(workspace_id) {
+            let _ = tx.send_replace(None);
+        }
+    }
+}
+
+fn current_unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
 
 /// Longest workspace id a streaming request may name.
 const MAX_WORKSPACE_ID_BYTES: usize = 64;
@@ -167,6 +259,11 @@ pub struct Dispatcher {
     /// Guest vsock ports that typed guest operations used, per workspace.
     /// Raw channels may not open these ports.
     agent_ports: Mutex<HashMap<String, HashSet<u32>>>,
+    /// Per-workspace active human takeover lease state pushed via `SetTakeoverLease`.
+    takeover_leases: Arc<TakeoverLeaseRegistry>,
+    /// Optional Ed25519 verifying key of the local task runtime used to authenticate
+    /// [`TakeoverLeaseToken`] on `/run/ne-supervisor/viewport.sock`.
+    runtime_verifying_key: Option<[u8; 32]>,
     /// Test-only vsock targets keyed by workspace id, so streaming tests
     /// can drive a mock guest without a live microVM.
     #[cfg(any(test, feature = "test-support"))]
@@ -186,9 +283,19 @@ impl Dispatcher {
             stream_limits: StreamLimits::default(),
             admission: StreamAdmission::default(),
             agent_ports: Mutex::new(HashMap::new()),
+            takeover_leases: Arc::new(TakeoverLeaseRegistry::default()),
+            runtime_verifying_key: None,
             #[cfg(any(test, feature = "test-support"))]
             vsock_overrides: Mutex::new(VsockOverrides::default()),
         }
+    }
+
+    /// Configure the Ed25519 verifying key used to authenticate [`TakeoverLeaseToken`]
+    /// on `/run/ne-supervisor/viewport.sock`.
+    #[must_use]
+    pub fn with_runtime_verifying_key(mut self, verifying_key: [u8; 32]) -> Self {
+        self.runtime_verifying_key = Some(verifying_key);
+        self
     }
 
     /// Replace the streaming admission and time bounds.
@@ -347,20 +454,112 @@ impl Dispatcher {
         write_line_within(client_wr, line, self.stream_limits.notify_timeout).await
     }
 
-    /// Serve one streaming request on an IPC connection.
-    ///
-    /// The request owns the rest of the connection. Every rejection is sent
-    /// as one terminal line in the request's own framing:
-    /// [`SupervisorStreamEvent::Error`] for `RunCommandStream` and
-    /// [`VsockChannelFrame::Error`] for `OpenVsockChannel`.
-    ///
-    /// A valid request must take an admission slot (host-wide and per
-    /// workspace, see [`StreamLimits`]) before the guest socket opens; a
-    /// full host or workspace answers `CapacityExceeded`. The slot is held
-    /// until the stream ends.
-    ///
-    /// # Errors
-    /// IO failure writing a rejection line to the client.
+    /// Enforce role-separated socket authorization for a streaming request.
+    fn check_stream_role(
+        &self,
+        role: SocketRole,
+        req: &SupervisorRequest,
+    ) -> Result<(), (SupervisorErrorKind, String)> {
+        match (role, req) {
+            (SocketRole::BrowserTool, SupervisorRequest::OpenVsockChannel(r)) => {
+                if r.guest_port != BROWSER_TOOL_VSOCK_PORT {
+                    return Err((
+                        SupervisorErrorKind::Unauthorized,
+                        format!(
+                            "tool socket permits only port {BROWSER_TOOL_VSOCK_PORT}, got {}",
+                            r.guest_port
+                        ),
+                    ));
+                }
+                Ok(())
+            }
+            (SocketRole::BrowserTool, _) => Err((
+                SupervisorErrorKind::Unauthorized,
+                "tool socket permits only OpenVsockChannel on port 54".to_owned(),
+            )),
+            (SocketRole::BrowserViewport, SupervisorRequest::OpenVsockChannel(r)) => {
+                if r.guest_port != BROWSER_VIEWPORT_VSOCK_PORT {
+                    return Err((
+                        SupervisorErrorKind::Unauthorized,
+                        format!(
+                            "viewport socket permits only port {BROWSER_VIEWPORT_VSOCK_PORT}, got {}",
+                            r.guest_port
+                        ),
+                    ));
+                }
+                self.verify_viewport_lease(r).map(|_| ())
+            }
+            (SocketRole::BrowserViewport, _) => Err((
+                SupervisorErrorKind::Unauthorized,
+                "viewport socket permits only OpenVsockChannel on port 53".to_owned(),
+            )),
+            (SocketRole::General, SupervisorRequest::OpenVsockChannel(r))
+                if r.guest_port == BROWSER_VIEWPORT_VSOCK_PORT
+                    || r.guest_port == BROWSER_TOOL_VSOCK_PORT =>
+            {
+                Err((
+                    SupervisorErrorKind::Unauthorized,
+                    "browser ports 53 and 54 are reserved for their dedicated role sockets"
+                        .to_owned(),
+                ))
+            }
+            (SocketRole::General, SupervisorRequest::RunCommandStream(r))
+                if r.guest_port == BROWSER_VIEWPORT_VSOCK_PORT
+                    || r.guest_port == BROWSER_TOOL_VSOCK_PORT =>
+            {
+                Err((
+                    SupervisorErrorKind::Unauthorized,
+                    "browser ports 53 and 54 are reserved for their dedicated role sockets"
+                        .to_owned(),
+                ))
+            }
+            (SocketRole::General, _) => Ok(()),
+        }
+    }
+
+    fn verify_viewport_lease(
+        &self,
+        req: &OpenVsockChannelRequest,
+    ) -> Result<ActiveTakeoverLease, (SupervisorErrorKind, String)> {
+        let Some(token) = &req.lease_token else {
+            return Err((
+                SupervisorErrorKind::Unauthorized,
+                "viewport port 53 requires a signed takeover lease token".to_owned(),
+            ));
+        };
+        let Some(vk) = &self.runtime_verifying_key else {
+            return Err((
+                SupervisorErrorKind::Unauthorized,
+                "runtime verifying key is not configured for viewport lease verification"
+                    .to_owned(),
+            ));
+        };
+        let now = current_unix_secs();
+        token
+            .verify(vk, now)
+            .map_err(|e| (SupervisorErrorKind::Unauthorized, e.to_string()))?;
+        let Some(active) = self.takeover_leases.current(&req.workspace_id) else {
+            return Err((
+                SupervisorErrorKind::Unauthorized,
+                "no active takeover lease for workspace".to_owned(),
+            ));
+        };
+        let target_workspace = req.workspace_id.as_str();
+        if active.exp_unix <= now
+            || token.enclave_id != target_workspace
+            || token.unit_id != active.unit_id
+            || token.jti != active.jti
+            || token.exp_unix != active.exp_unix
+        {
+            return Err((
+                SupervisorErrorKind::Unauthorized,
+                "takeover lease token does not match active supervisor lease".to_owned(),
+            ));
+        }
+        Ok(active)
+    }
+
+    /// Serve one streaming request on the general IPC socket.
     pub async fn dispatch_stream<R, W>(
         &self,
         req: SupervisorRequest,
@@ -371,9 +570,27 @@ impl Dispatcher {
         R: AsyncBufRead + Unpin + Send,
         W: AsyncWrite + Unpin + Send,
     {
-        let rejection = req
-            .profile_rejection(self.workspaces.execution_profile())
-            .map(|message| (SupervisorErrorKind::UnsupportedForProfile, message));
+        self.dispatch_stream_with_role(SocketRole::General, req, client_rd, client_wr)
+            .await
+    }
+
+    /// Serve one streaming request on a role-separated IPC socket.
+    pub async fn dispatch_stream_with_role<R, W>(
+        &self,
+        role: SocketRole,
+        req: SupervisorRequest,
+        client_rd: &mut R,
+        client_wr: &mut W,
+    ) -> std::io::Result<()>
+    where
+        R: AsyncBufRead + Unpin + Send,
+        W: AsyncWrite + Unpin + Send,
+    {
+        let role_rejection = self.check_stream_role(role, &req).err();
+        let rejection = role_rejection.or_else(|| {
+            req.profile_rejection(self.workspaces.execution_profile())
+                .map(|message| (SupervisorErrorKind::UnsupportedForProfile, message))
+        });
         match req {
             SupervisorRequest::RunCommandStream(r) => {
                 let rejection = rejection.or_else(|| {
@@ -553,9 +770,29 @@ impl Dispatcher {
         )
         .await;
 
-        let outcome =
+        let outcome = if req.guest_port == BROWSER_VIEWPORT_VSOCK_PORT {
+            let verified_lease = match self.verify_viewport_lease(req) {
+                Ok(lease) => lease,
+                Err((kind, message)) => {
+                    return self
+                        .reject(client_wr, &VsockChannelFrame::Error { kind, message })
+                        .await;
+                }
+            };
+            let lease_rx = self.takeover_leases.subscribe(&req.workspace_id);
+            crate::stream::relay_viewport_v2_channel(
+                conn,
+                client_rd,
+                client_wr,
+                &self.stream_limits,
+                verified_lease,
+                lease_rx,
+            )
+            .await
+        } else {
             crate::stream::relay_vsock_channel(conn, client_rd, client_wr, &self.stream_limits)
-                .await;
+                .await
+        };
         info!(workspace_id = %req.workspace_id, guest_port = req.guest_port, reason = %outcome.reason, "vsock channel closed");
         let mut payload = serde_json::json!({
             "guest_port": req.guest_port,
@@ -574,10 +811,83 @@ impl Dispatcher {
         Ok(())
     }
 
-    /// Dispatch one request. Always returns a response — error paths
-    /// surface as [`SupervisorResponse::Error`] rather than panicking,
-    /// because the IPC loop must remain alive after a bad call.
+    /// Dispatch one unary request on the general IPC socket.
     pub async fn dispatch(&self, req: SupervisorRequest) -> SupervisorResponse {
+        self.dispatch_with_role(SocketRole::General, req).await
+    }
+
+    /// Dispatch one unary request on a role-separated IPC socket. Always returns a response —
+    /// error paths surface as [`SupervisorResponse::Error`] rather than panicking,
+    /// because the IPC loop must remain alive after a bad call.
+    pub async fn dispatch_with_role(
+        &self,
+        role: SocketRole,
+        req: SupervisorRequest,
+    ) -> SupervisorResponse {
+        match (role, &req) {
+            (
+                SocketRole::BrowserTool,
+                SupervisorRequest::Ping | SupervisorRequest::SetTakeoverLease(_),
+            )
+            | (SocketRole::BrowserViewport, SupervisorRequest::Ping) => {}
+            (SocketRole::General, SupervisorRequest::SetTakeoverLease(_)) => {
+                return SupervisorResponse::Error {
+                    kind: SupervisorErrorKind::Unauthorized,
+                    message: "SetTakeoverLease is reserved for the browser tool socket".to_owned(),
+                };
+            }
+            (
+                SocketRole::General,
+                SupervisorRequest::RunCommand(r),
+            ) if r.guest_port == BROWSER_VIEWPORT_VSOCK_PORT
+                || r.guest_port == BROWSER_TOOL_VSOCK_PORT =>
+            {
+                return SupervisorResponse::Error {
+                    kind: SupervisorErrorKind::Unauthorized,
+                    message: "browser ports 53 and 54 are reserved for their dedicated role sockets"
+                        .to_owned(),
+                };
+            }
+            (
+                SocketRole::General,
+                SupervisorRequest::WriteFile(r),
+            ) if r.guest_port == BROWSER_VIEWPORT_VSOCK_PORT
+                || r.guest_port == BROWSER_TOOL_VSOCK_PORT =>
+            {
+                return SupervisorResponse::Error {
+                    kind: SupervisorErrorKind::Unauthorized,
+                    message: "browser ports 53 and 54 are reserved for their dedicated role sockets"
+                        .to_owned(),
+                };
+            }
+            (
+                SocketRole::General,
+                SupervisorRequest::ReadFile(r),
+            ) if r.guest_port == BROWSER_VIEWPORT_VSOCK_PORT
+                || r.guest_port == BROWSER_TOOL_VSOCK_PORT =>
+            {
+                return SupervisorResponse::Error {
+                    kind: SupervisorErrorKind::Unauthorized,
+                    message: "browser ports 53 and 54 are reserved for their dedicated role sockets"
+                        .to_owned(),
+                };
+            }
+            (SocketRole::General, _) => {}
+            (SocketRole::BrowserTool, _) => {
+                return SupervisorResponse::Error {
+                    kind: SupervisorErrorKind::Unauthorized,
+                    message: "tool socket permits only Ping, SetTakeoverLease, and port 54"
+                        .to_owned(),
+                };
+            }
+            (SocketRole::BrowserViewport, _) => {
+                return SupervisorResponse::Error {
+                    kind: SupervisorErrorKind::Unauthorized,
+                    message: "viewport socket permits only Ping and port 53".to_owned(),
+                };
+            }
+        }
+
         if let Some(message) = req.profile_rejection(self.workspaces.execution_profile()) {
             return SupervisorResponse::Error {
                 kind: SupervisorErrorKind::UnsupportedForProfile,
@@ -599,12 +909,14 @@ impl Dispatcher {
             SupervisorRequest::CreateWorkspace(req) => Box::pin(self.workspaces.create(req)).await,
             SupervisorRequest::Terminate(req) => {
                 let workspace_id = req.workspace_id.clone();
+                self.takeover_leases.clear(&workspace_id);
                 let resp = self.workspaces.terminate(req).await;
                 if !matches!(resp, SupervisorResponse::Error { .. }) {
                     self.forget_agent_ports(&workspace_id);
                 }
                 resp
             }
+            SupervisorRequest::SetTakeoverLease(req) => self.handle_set_takeover_lease(req),
             SupervisorRequest::RunCommand(req) => {
                 self.record_agent_port(&req.workspace_id, req.guest_port);
                 self.workspaces.run_command(req).await
@@ -652,6 +964,59 @@ impl Dispatcher {
                 kind: SupervisorErrorKind::Unsupported,
                 message: "operation not implemented in this supervisor build".to_string(),
             },
+        }
+    }
+
+    fn handle_set_takeover_lease(&self, req: SetTakeoverLeaseRequest) -> SupervisorResponse {
+        if let Err(message) = validate_workspace_id(&req.workspace_id) {
+            return SupervisorResponse::Error {
+                kind: SupervisorErrorKind::InvalidRequest,
+                message,
+            };
+        }
+        if !req.active {
+            if req.jti.is_empty() {
+                return SupervisorResponse::Error {
+                    kind: SupervisorErrorKind::InvalidRequest,
+                    message: "takeover lease revocation requires non-empty jti".to_owned(),
+                };
+            }
+            let still_active = self
+                .takeover_leases
+                .revoke_if_jti(&req.workspace_id, &req.jti);
+            return SupervisorResponse::TakeoverLeaseUpdated {
+                workspace_id: req.workspace_id,
+                active: still_active,
+            };
+        }
+        let Some(secret) = req.human_intent_secret else {
+            return SupervisorResponse::Error {
+                kind: SupervisorErrorKind::InvalidRequest,
+                message: "active takeover lease requires human_intent_secret".to_owned(),
+            };
+        };
+        if req.unit_id.is_empty()
+            || req.takeover_request_id.is_empty()
+            || req.jti.is_empty()
+            || secret.len() < 22
+            || secret.len() > 128
+        {
+            return SupervisorResponse::Error {
+                kind: SupervisorErrorKind::InvalidRequest,
+                message: "invalid takeover lease fields".to_owned(),
+            };
+        }
+        let lease = ActiveTakeoverLease {
+            unit_id: req.unit_id,
+            takeover_request_id: req.takeover_request_id,
+            jti: req.jti,
+            exp_unix: req.exp_unix,
+            human_intent_secret: secret,
+        };
+        self.takeover_leases.set(&req.workspace_id, Some(lease));
+        SupervisorResponse::TakeoverLeaseUpdated {
+            workspace_id: req.workspace_id,
+            active: true,
         }
     }
 }
@@ -856,6 +1221,7 @@ mod tests {
             SupervisorRequest::OpenVsockChannel(OpenVsockChannelRequest {
                 workspace_id: "ws-ports".into(),
                 guest_port,
+                lease_token: None,
             }),
             &mut rd,
             &mut wr,
@@ -869,6 +1235,126 @@ mod tests {
             .await
             .expect("read reply");
         serde_json::from_str(line.trim_end()).expect("frame")
+    }
+
+    #[tokio::test]
+    async fn role_separated_sockets_enforce_port_53_and_54_isolation() {
+        use base64::Engine as _;
+        use ed25519_dalek::{Signer as _, SigningKey};
+
+        let signing_key = SigningKey::from_bytes(&[11u8; 32]);
+        let d = test_dispatcher()
+            .await
+            .with_runtime_verifying_key(signing_key.verifying_key().to_bytes());
+
+        // Viewport socket MUST NOT open port 54 or invoke SetTakeoverLease.
+        let (c1, s1) = tokio::io::duplex(1 << 14);
+        let (rd, mut wr) = tokio::io::split(s1);
+        let mut rd = tokio::io::BufReader::new(rd);
+        d.dispatch_stream_with_role(
+            SocketRole::BrowserViewport,
+            SupervisorRequest::OpenVsockChannel(OpenVsockChannelRequest {
+                workspace_id: "ws-b1".into(),
+                guest_port: BROWSER_TOOL_VSOCK_PORT,
+                lease_token: None,
+            }),
+            &mut rd,
+            &mut wr,
+        )
+        .await
+        .expect("written");
+        drop(wr);
+        let mut line = String::new();
+        let mut c1 = tokio::io::BufReader::new(c1);
+        tokio::io::AsyncBufReadExt::read_line(&mut c1, &mut line)
+            .await
+            .expect("read");
+        let frame: VsockChannelFrame = serde_json::from_str(line.trim_end()).expect("frame");
+        assert!(matches!(
+            frame,
+            VsockChannelFrame::Error {
+                kind: SupervisorErrorKind::Unauthorized,
+                ..
+            }
+        ));
+
+        // Tool socket MUST NOT open port 53.
+        let (c2, s2) = tokio::io::duplex(1 << 14);
+        let (rd2, mut wr2) = tokio::io::split(s2);
+        let mut rd2 = tokio::io::BufReader::new(rd2);
+        d.dispatch_stream_with_role(
+            SocketRole::BrowserTool,
+            SupervisorRequest::OpenVsockChannel(OpenVsockChannelRequest {
+                workspace_id: "ws-b1".into(),
+                guest_port: BROWSER_VIEWPORT_VSOCK_PORT,
+                lease_token: None,
+            }),
+            &mut rd2,
+            &mut wr2,
+        )
+        .await
+        .expect("written");
+        drop(wr2);
+        line.clear();
+        let mut c2 = tokio::io::BufReader::new(c2);
+        tokio::io::AsyncBufReadExt::read_line(&mut c2, &mut line)
+            .await
+            .expect("read");
+        let frame2: VsockChannelFrame = serde_json::from_str(line.trim_end()).expect("frame");
+        assert!(matches!(
+            frame2,
+            VsockChannelFrame::Error {
+                kind: SupervisorErrorKind::Unauthorized,
+                ..
+            }
+        ));
+
+        // SetTakeoverLease succeeds on BrowserTool and fails Unauthorized on BrowserViewport.
+        let exp = current_unix_secs() + 60;
+        let lease_req = SupervisorRequest::SetTakeoverLease(SetTakeoverLeaseRequest {
+            workspace_id: "ws-b1".into(),
+            unit_id: "unit-1".into(),
+            takeover_request_id: "tk-1".into(),
+            jti: "jti-1".into(),
+            exp_unix: exp,
+            human_intent_secret: Some("0123456789abcdef0123456789abcdef".into()),
+            active: true,
+        });
+        assert!(matches!(
+            d.dispatch_with_role(SocketRole::BrowserViewport, lease_req.clone())
+                .await,
+            SupervisorResponse::Error {
+                kind: SupervisorErrorKind::Unauthorized,
+                ..
+            }
+        ));
+        assert!(matches!(
+            d.dispatch_with_role(SocketRole::BrowserTool, lease_req)
+                .await,
+            SupervisorResponse::TakeoverLeaseUpdated { active: true, .. }
+        ));
+
+        // Signed lease token matching active lease passes check_stream_role on BrowserViewport.
+        let msg = ne_protocol::browser_workspace::TakeoverLeaseToken::signing_bytes(
+            "ws-b1", "unit-1", "jti-1", exp,
+        );
+        let sig = signing_key.sign(&msg);
+        let token = ne_protocol::browser_workspace::TakeoverLeaseToken {
+            enclave_id: "ws-b1".into(),
+            unit_id: "unit-1".into(),
+            jti: "jti-1".into(),
+            exp_unix: exp,
+            signature_base64: base64::engine::general_purpose::STANDARD.encode(sig.to_bytes()),
+        };
+        let open_req = SupervisorRequest::OpenVsockChannel(OpenVsockChannelRequest {
+            workspace_id: "ws-b1".into(),
+            guest_port: BROWSER_VIEWPORT_VSOCK_PORT,
+            lease_token: Some(token),
+        });
+        assert!(
+            d.check_stream_role(SocketRole::BrowserViewport, &open_req)
+                .is_ok()
+        );
     }
 
     #[tokio::test]

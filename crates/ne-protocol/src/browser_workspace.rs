@@ -26,6 +26,21 @@ pub const BROWSER_VIEWPORT_VSOCK_PORT: u32 = 53;
 /// Maximum raw byte payload of one viewport frame (matches [`MAX_VSOCK_FRAME_BYTES`]).
 pub const MAX_VIEWPORT_FRAME_BYTES: usize = MAX_VSOCK_FRAME_BYTES;
 
+/// Protocol version number required on every [`ViewportRelayFrameV2`] wire frame.
+pub const VIEWPORT_RELAY_PROTOCOL_VERSION_V2: u8 = 2;
+
+/// Maximum raw bytes per V2 viewport chunk (`64 KiB`).
+pub const MAX_VIEWPORT_V2_CHUNK_BYTES: usize = 65_536;
+
+/// Maximum number of chunks permitted in one assembled V2 viewport frame (`<= 2 MiB`).
+pub const MAX_VIEWPORT_V2_CHUNK_COUNT: u16 = 32;
+
+/// Maximum UTF-8 byte length of a [`BrowserInputEventV2::TextInput`] payload.
+pub const MAX_INPUT_UTF8_TEXT_BYTES: usize = 256;
+
+/// Domain separator for supervisor viewport lease tokens signed by the local task runtime.
+pub const TAKEOVER_LEASE_TOKEN_DOMAIN: &[u8] = b"oags:takeover-lease-token:v1\0";
+
 /// Maximum encoded JSON byte length of one signed takeover descriptor presented to the relay.
 pub const MAX_TAKEOVER_DESCRIPTOR_JSON_BYTES: usize = 4096;
 
@@ -851,6 +866,351 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
+/// Bounded pointer, scroll, keyboard, or UTF-8 text input forwarded during an authorized
+/// V2 human takeover session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(deny_unknown_fields)]
+pub enum BrowserInputEventV2 {
+    /// Pointer move or click at `(x, y)` coordinates within the active viewport.
+    PointerClick {
+        /// Horizontal coordinate in viewport pixels.
+        x: u16,
+        /// Vertical coordinate in viewport pixels.
+        y: u16,
+        /// Mouse button index (`0` = primary, `1` = middle, `2` = secondary).
+        button: u8,
+    },
+    /// Pointer movement within the active viewport.
+    PointerMove {
+        /// Horizontal coordinate in viewport pixels.
+        x: u16,
+        /// Vertical coordinate in viewport pixels.
+        y: u16,
+    },
+    /// Scroll wheel delta in pixels.
+    Scroll {
+        /// Horizontal scroll delta (`-4096..=4096`).
+        delta_x: i16,
+        /// Vertical scroll delta (`-4096..=4096`).
+        delta_y: i16,
+    },
+    /// Key press event using a bounded W3C `KeyboardEvent.key` string (`1..=32` printable ASCII).
+    KeyPress {
+        /// Key identifier (non-empty printable ASCII, max 32 bytes).
+        key: String,
+    },
+    /// Bounded UTF-8 text entry (`1..=256` bytes, no ASCII control bytes).
+    TextInput {
+        /// UTF-8 text payload.
+        text: String,
+    },
+}
+
+impl BrowserInputEventV2 {
+    /// Validate coordinates, key bounds, and UTF-8 text bounds against `max_width` and `max_height`.
+    ///
+    /// # Errors
+    /// Returns [`BrowserWorkspaceError::InvalidFrame`] if any field is out of bounds.
+    pub fn validate(&self, max_width: u16, max_height: u16) -> Result<(), BrowserWorkspaceError> {
+        let clamped_w = max_width.min(MAX_VIEWPORT_WIDTH);
+        let clamped_h = max_height.min(MAX_VIEWPORT_HEIGHT);
+        match self {
+            Self::PointerClick { x, y, button } => {
+                if *x >= clamped_w || *y >= clamped_h || *button > 2 {
+                    return Err(BrowserWorkspaceError::InvalidFrame(
+                        "v2 pointer click outside viewport bounds or invalid button",
+                    ));
+                }
+            }
+            Self::PointerMove { x, y } => {
+                if *x >= clamped_w || *y >= clamped_h {
+                    return Err(BrowserWorkspaceError::InvalidFrame(
+                        "v2 pointer move outside viewport bounds",
+                    ));
+                }
+            }
+            Self::Scroll { delta_x, delta_y } => {
+                if delta_x.unsigned_abs() > 4096 || delta_y.unsigned_abs() > 4096 {
+                    return Err(BrowserWorkspaceError::InvalidFrame(
+                        "v2 scroll delta exceeds bound",
+                    ));
+                }
+            }
+            Self::KeyPress { key } => {
+                if key.is_empty()
+                    || key.len() > 32
+                    || !key.bytes().all(|b| b.is_ascii_graphic() || b == b' ')
+                {
+                    return Err(BrowserWorkspaceError::InvalidFrame(
+                        "v2 key identifier must be 1..=32 printable ASCII bytes",
+                    ));
+                }
+            }
+            Self::TextInput { text } => {
+                if text.is_empty()
+                    || text.len() > MAX_INPUT_UTF8_TEXT_BYTES
+                    || text.bytes().any(|b| b < 0x20 || b == 0x7f)
+                {
+                    return Err(BrowserWorkspaceError::InvalidFrame(
+                        "v2 text input must be 1..=256 non-control UTF-8 bytes",
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Versioned V2 NDJSON frame carried over port `53` ([`BROWSER_VIEWPORT_VSOCK_PORT`]).
+///
+/// Every frame carries `"protocol_version": 2` and `#[serde(deny_unknown_fields)]`.
+/// V1 frames lacking `protocol_version == 2` are rejected fail-closed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "frame", rename_all = "snake_case")]
+#[serde(deny_unknown_fields)]
+pub enum ViewportRelayFrameV2 {
+    /// Guest-to-relay encoded viewport frame chunk (`<= 64 KiB` raw, `chunk_count <= 32`).
+    ViewportChunk {
+        /// Must equal [`VIEWPORT_RELAY_PROTOCOL_VERSION_V2`] (`2`).
+        protocol_version: u8,
+        /// Monotonic frame sequence number.
+        seq: u64,
+        /// Zero-based chunk index within `frame_id`.
+        chunk_index: u16,
+        /// Total chunk count for this frame (`1..=32`).
+        chunk_count: u16,
+        /// Viewport width in pixels.
+        width: u16,
+        /// Viewport height in pixels.
+        height: u16,
+        /// Standard base64-encoded image chunk (`<= 64 KiB` raw).
+        data_b64: String,
+    },
+    /// Relay-to-guest human input event during an active supervisor-bracketed takeover lease.
+    Input {
+        /// Must equal [`VIEWPORT_RELAY_PROTOCOL_VERSION_V2`] (`2`).
+        protocol_version: u8,
+        /// Monotonic input sequence number.
+        seq: u64,
+        /// Bounded input payload.
+        event: BrowserInputEventV2,
+    },
+    /// Supervisor-injected control frame announcing that an authorized human takeover lease
+    /// has started. Relay-sent `TakeoverStarted` frames are dropped by the supervisor.
+    TakeoverStarted {
+        /// Must equal [`VIEWPORT_RELAY_PROTOCOL_VERSION_V2`] (`2`).
+        protocol_version: u8,
+        /// Correlation identifier of the takeover request.
+        takeover_request_id: String,
+        /// Unix expiry timestamp (seconds) enforced by the supervisor and guest.
+        exp_unix: u64,
+        /// Lease-scoped 128-bit secret used by the guest CDP pipe for user-gesture auth routes.
+        human_intent_secret: String,
+    },
+    /// Supervisor-injected control frame announcing that the takeover lease has ended.
+    /// Relay-sent `TakeoverEnded` frames are dropped by the supervisor.
+    TakeoverEnded {
+        /// Must equal [`VIEWPORT_RELAY_PROTOCOL_VERSION_V2`] (`2`).
+        protocol_version: u8,
+        /// Correlation identifier of the takeover request.
+        takeover_request_id: String,
+    },
+    /// Liveness heartbeat.
+    Heartbeat {
+        /// Must equal [`VIEWPORT_RELAY_PROTOCOL_VERSION_V2`] (`2`).
+        protocol_version: u8,
+        /// Monotonic heartbeat sequence number.
+        seq: u64,
+    },
+}
+
+impl ViewportRelayFrameV2 {
+    /// Return the wire `protocol_version` field.
+    #[must_use]
+    pub const fn protocol_version(&self) -> u8 {
+        match self {
+            Self::ViewportChunk {
+                protocol_version, ..
+            }
+            | Self::Input {
+                protocol_version, ..
+            }
+            | Self::TakeoverStarted {
+                protocol_version, ..
+            }
+            | Self::TakeoverEnded {
+                protocol_version, ..
+            }
+            | Self::Heartbeat {
+                protocol_version, ..
+            } => *protocol_version,
+        }
+    }
+
+    /// Validate protocol version (`== 2`), chunk bounds, and input bounds.
+    ///
+    /// # Errors
+    /// Returns [`BrowserWorkspaceError::InvalidFrame`] if any invariant fails.
+    pub fn validate(&self, max_width: u16, max_height: u16) -> Result<(), BrowserWorkspaceError> {
+        if self.protocol_version() != VIEWPORT_RELAY_PROTOCOL_VERSION_V2 {
+            return Err(BrowserWorkspaceError::InvalidFrame(
+                "viewport relay frame must declare protocol_version == 2",
+            ));
+        }
+        let clamped_w = max_width.min(MAX_VIEWPORT_WIDTH);
+        let clamped_h = max_height.min(MAX_VIEWPORT_HEIGHT);
+        match self {
+            Self::ViewportChunk {
+                chunk_index,
+                chunk_count,
+                width,
+                height,
+                data_b64,
+                ..
+            } => {
+                if *chunk_count == 0
+                    || *chunk_count > MAX_VIEWPORT_V2_CHUNK_COUNT
+                    || *chunk_index >= *chunk_count
+                {
+                    return Err(BrowserWorkspaceError::InvalidFrame(
+                        "v2 viewport chunk index/count out of bounds",
+                    ));
+                }
+                if !(320..=clamped_w).contains(width) || !(240..=clamped_h).contains(height) {
+                    return Err(BrowserWorkspaceError::InvalidFrame(
+                        "v2 viewport chunk dimensions exceed bounds",
+                    ));
+                }
+                let _ = decode_bounded_chunk(data_b64, MAX_VIEWPORT_V2_CHUNK_BYTES).map_err(
+                    |_| {
+                        BrowserWorkspaceError::InvalidFrame(
+                            "v2 viewport chunk base64 invalid or exceeds 64 KiB",
+                        )
+                    },
+                )?;
+            }
+            Self::Input { event, .. } => {
+                event.validate(clamped_w, clamped_h)?;
+            }
+            Self::TakeoverStarted {
+                takeover_request_id,
+                human_intent_secret,
+                ..
+            } => {
+                if takeover_request_id.is_empty() || takeover_request_id.len() > 128 {
+                    return Err(BrowserWorkspaceError::InvalidFrame(
+                        "invalid takeover_request_id in TakeoverStarted",
+                    ));
+                }
+                if human_intent_secret.len() < 22 || human_intent_secret.len() > 128 {
+                    return Err(BrowserWorkspaceError::InvalidFrame(
+                        "invalid human_intent_secret in TakeoverStarted",
+                    ));
+                }
+            }
+            Self::TakeoverEnded {
+                takeover_request_id,
+                ..
+            } => {
+                if takeover_request_id.is_empty() || takeover_request_id.len() > 128 {
+                    return Err(BrowserWorkspaceError::InvalidFrame(
+                        "invalid takeover_request_id in TakeoverEnded",
+                    ));
+                }
+            }
+            Self::Heartbeat { .. } => {}
+        }
+        Ok(())
+    }
+
+    /// Parse and validate a V2 frame from raw JSON bytes (rejecting V1 frames fail-closed).
+    ///
+    /// # Errors
+    /// Returns [`BrowserWorkspaceError::InvalidFrame`] on parse or validation failure.
+    pub fn parse_and_validate(
+        raw: &[u8],
+        max_width: u16,
+        max_height: u16,
+    ) -> Result<Self, BrowserWorkspaceError> {
+        let frame: Self = serde_json::from_slice(raw)
+            .map_err(|_| BrowserWorkspaceError::InvalidFrame("malformed or non-V2 viewport frame"))?;
+        frame.validate(max_width, max_height)?;
+        Ok(frame)
+    }
+}
+
+/// Short-lived Ed25519-signed lease token presented by the viewport relay on
+/// `/run/ne-supervisor/viewport.sock` when opening port `53`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TakeoverLeaseToken {
+    /// Target live enclave workspace identifier.
+    pub enclave_id: String,
+    /// Work unit identifier bound to the takeover lease.
+    pub unit_id: String,
+    /// Single-use takeover descriptor `jti`.
+    pub jti: String,
+    /// Lease expiry Unix timestamp (seconds).
+    pub exp_unix: u64,
+    /// Standard base64-encoded 64-byte Ed25519 signature over the canonical signing message.
+    pub signature_base64: String,
+}
+
+impl TakeoverLeaseToken {
+    /// Build the canonical domain-separated byte vector signed by the local task runtime.
+    #[must_use]
+    pub fn signing_bytes(enclave_id: &str, unit_id: &str, jti: &str, exp_unix: u64) -> Vec<u8> {
+        let mut msg = Vec::with_capacity(
+            TAKEOVER_LEASE_TOKEN_DOMAIN.len() + enclave_id.len() + unit_id.len() + jti.len() + 24,
+        );
+        msg.extend_from_slice(TAKEOVER_LEASE_TOKEN_DOMAIN);
+        for field in [enclave_id.as_bytes(), unit_id.as_bytes(), jti.as_bytes()] {
+            let len = u32::try_from(field.len()).unwrap_or(u32::MAX);
+            msg.extend_from_slice(&len.to_be_bytes());
+            msg.extend_from_slice(field);
+        }
+        msg.extend_from_slice(&exp_unix.to_be_bytes());
+        msg
+    }
+
+    /// Verify the Ed25519 signature and expiry of this lease token against `verifying_key_bytes`.
+    ///
+    /// # Errors
+    /// Returns [`BrowserWorkspaceError::InvalidTakeoverDescriptor`] if the signature is invalid,
+    /// the key is invalid, or the token is expired at `now_unix`.
+    pub fn verify(
+        &self,
+        verifying_key_bytes: &[u8; 32],
+        now_unix: u64,
+    ) -> Result<(), BrowserWorkspaceError> {
+        if self.enclave_id.is_empty() || self.unit_id.is_empty() || self.jti.is_empty() {
+            return Err(BrowserWorkspaceError::InvalidTakeoverDescriptor(
+                "lease token missing required identifier",
+            ));
+        }
+        if now_unix >= self.exp_unix {
+            return Err(BrowserWorkspaceError::InvalidTakeoverDescriptor(
+                "lease token expired",
+            ));
+        }
+        let vk = VerifyingKey::from_bytes(verifying_key_bytes).map_err(|_| {
+            BrowserWorkspaceError::InvalidTakeoverDescriptor("invalid runtime verifying key")
+        })?;
+        let sig_bytes = BASE64.decode(&self.signature_base64).map_err(|_| {
+            BrowserWorkspaceError::InvalidTakeoverDescriptor("invalid lease token signature base64")
+        })?;
+        let sig = Signature::from_slice(&sig_bytes).map_err(|_| {
+            BrowserWorkspaceError::InvalidTakeoverDescriptor("invalid lease token signature length")
+        })?;
+        let msg = Self::signing_bytes(&self.enclave_id, &self.unit_id, &self.jti, self.exp_unix);
+        vk.verify_strict(&msg, &sig).map_err(|_| {
+            BrowserWorkspaceError::InvalidTakeoverDescriptor("lease token signature mismatch")
+        })?;
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -909,6 +1269,7 @@ mod tests {
             "https://127.0.0.1",
             "https://127.0.0.0x1",
             "https://0x7f.0x0.0x0.0x1",
+            "https://metadata.google.internal",
             "https://portal.example.gov:443",
             "http://portal.example.gov",
         ] {
@@ -995,5 +1356,56 @@ mod tests {
             verify_takeover_relay_descriptor(&signed2, &rolled_back_ctx, &mut guard),
             Err(BrowserWorkspaceError::ClockRollback)
         );
+    }
+
+    #[test]
+    fn viewport_relay_frame_v2_rejects_v1_and_enforces_bounds() {
+        // V1 frame lacks protocol_version: 2 and must be rejected fail-closed.
+        let v1_json = br#"{"frame":"heartbeat","seq":1}"#;
+        assert!(ViewportRelayFrameV2::parse_and_validate(v1_json, 1920, 1080).is_err());
+
+        // V2 with wrong version fails closed.
+        let wrong_ver = br#"{"frame":"heartbeat","protocol_version":1,"seq":1}"#;
+        assert!(ViewportRelayFrameV2::parse_and_validate(wrong_ver, 1920, 1080).is_err());
+
+        // Valid V2 heartbeat passes.
+        let ok_hb = br#"{"frame":"heartbeat","protocol_version":2,"seq":1}"#;
+        assert!(ViewportRelayFrameV2::parse_and_validate(ok_hb, 1920, 1080).is_ok());
+
+        // Valid V2 UTF-8 text input passes; oversized or control chars rejected.
+        let ok_txt = ViewportRelayFrameV2::Input {
+            protocol_version: VIEWPORT_RELAY_PROTOCOL_VERSION_V2,
+            seq: 2,
+            event: BrowserInputEventV2::TextInput {
+                text: "ticket-42".to_owned(),
+            },
+        };
+        assert!(ok_txt.validate(1920, 1080).is_ok());
+
+        let bad_txt = ViewportRelayFrameV2::Input {
+            protocol_version: VIEWPORT_RELAY_PROTOCOL_VERSION_V2,
+            seq: 3,
+            event: BrowserInputEventV2::TextInput {
+                text: "a".repeat(MAX_INPUT_UTF8_TEXT_BYTES + 1),
+            },
+        };
+        assert!(bad_txt.validate(1920, 1080).is_err());
+    }
+
+    #[test]
+    fn takeover_lease_token_verifies_ed25519_and_expiry() {
+        let signing_key = SigningKey::from_bytes(&[9u8; 32]);
+        let msg = TakeoverLeaseToken::signing_bytes("enc-1", "unit-1", "jti-1", 1_800_000_060);
+        let sig = signing_key.sign(&msg);
+        let token = TakeoverLeaseToken {
+            enclave_id: "enc-1".to_owned(),
+            unit_id: "unit-1".to_owned(),
+            jti: "jti-1".to_owned(),
+            exp_unix: 1_800_000_060,
+            signature_base64: BASE64.encode(sig.to_bytes()),
+        };
+        let vk = signing_key.verifying_key().to_bytes();
+        assert!(token.verify(&vk, 1_800_000_010).is_ok());
+        assert!(token.verify(&vk, 1_800_000_060).is_err());
     }
 }

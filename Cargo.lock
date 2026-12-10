@@ -1916,6 +1916,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "ne-browser-guest"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "clap",
+ "hex",
+ "ne-protocol",
+ "rand 0.8.8",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 1.0.69",
+ "tokio",
+ "tokio-vsock",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "ne-dns-filter"
 version = "0.2.0"
 dependencies = [
@@ -2048,18 +2068,22 @@ dependencies = [
  "anyhow",
  "bytes",
  "clap",
+ "hex",
  "http",
  "http-body-util",
  "hyper",
  "hyper-rustls",
  "hyper-util",
+ "ne-protocol",
  "openshell-pii",
  "openshell-supply-chain",
+ "rand 0.8.8",
  "rcgen",
  "rustls",
  "serde",
  "serde_json",
  "serde_yaml",
+ "sha2 0.10.9",
  "thiserror 1.0.69",
  "time",
  "tokio",

@@ -28,6 +28,10 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
+use ne_protocol::browser_workspace::{
+    MAX_VIEWPORT_HEIGHT, MAX_VIEWPORT_WIDTH, VIEWPORT_RELAY_PROTOCOL_VERSION_V2,
+    ViewportRelayFrameV2,
+};
 use ne_protocol::guest::{
     GuestErrorKind, GuestRequest, GuestStreamEvent, MAX_STREAM_CHUNK_BYTES,
     MAX_STREAM_CHUNK_EVENTS, MAX_STREAM_LINE_BYTES, MAX_STREAM_OUTPUT_BYTES, MAX_VSOCK_FRAME_BYTES,
@@ -42,8 +46,10 @@ use tokio::io::{
 };
 use tokio::net::UnixStream;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::sync::watch;
 use tokio::time::Instant;
 
+use crate::command::ActiveTakeoverLease;
 use crate::util::read_capped_line;
 
 /// Bound on the Firecracker `OK <host_port>` handshake reply.
@@ -648,6 +654,410 @@ enum ChannelEnd {
 /// Milliseconds since `start`, for the shared idle clock.
 fn elapsed_ms(start: Instant) -> u64 {
     millis(start.elapsed())
+}
+
+/// Host-enforced V2 viewport relay on port `53`, strictly pinned to one verified
+/// [`ActiveTakeoverLease`] `(unit_id, jti, exp_unix)`.
+///
+/// - Injects `TakeoverStarted` (carrying `bound_lease.human_intent_secret`) once on open.
+/// - Parses and validates V2 frames in BOTH directions:
+///   - Relay -> Guest permits ONLY `Input` and `Heartbeat` (rejecting V1 frames, `ViewportChunk`,
+///     and dropping relay-forged `TakeoverStarted`/`TakeoverEnded`).
+///   - Guest -> Relay parses bounded NDJSON lines and permits ONLY `ViewportChunk` and `Heartbeat`.
+/// - On lease expiry (`bound_lease.exp_unix`), revocation, or replacement by a different `jti`,
+///   injects `TakeoverEnded` into the guest and immediately closes BOTH directions.
+pub async fn relay_viewport_v2_channel<C, W>(
+    conn: VsockConnection,
+    client_rd: &mut C,
+    client_wr: &mut W,
+    limits: &StreamLimits,
+    bound_lease: ActiveTakeoverLease,
+    mut lease_rx: watch::Receiver<Option<ActiveTakeoverLease>>,
+) -> ChannelOutcome
+where
+    C: AsyncBufRead + Unpin + Send,
+    W: AsyncWrite + Unpin + Send,
+{
+    let VsockConnection {
+        reader: mut guest_rd,
+        writer: mut guest_wr,
+        ..
+    } = conn;
+    let start = Instant::now();
+    let frame_timeout = limits.frame_timeout;
+    let last_activity_ms = AtomicU64::new(0);
+    let bytes_to_guest = AtomicU64::new(0);
+    let bytes_from_guest = AtomicU64::new(0);
+
+    let deadline_sys = std::time::UNIX_EPOCH + Duration::from_secs(bound_lease.exp_unix);
+    let Ok(remaining) = deadline_sys.duration_since(std::time::SystemTime::now()) else {
+        return ChannelOutcome {
+            reason: "bound takeover lease already expired".to_owned(),
+            error: Some(SupervisorErrorKind::Unauthorized),
+            bytes_to_guest: 0,
+            bytes_from_guest: 0,
+        };
+    };
+    if remaining.is_zero() {
+        return ChannelOutcome {
+            reason: "bound takeover lease already expired".to_owned(),
+            error: Some(SupervisorErrorKind::Unauthorized),
+            bytes_to_guest: 0,
+            bytes_from_guest: 0,
+        };
+    }
+    let lease_deadline_instant = Instant::now() + remaining;
+
+    // Confirm the bound lease is still the active lease before injecting TakeoverStarted.
+    let lease_matches = |cur: &Option<ActiveTakeoverLease>| -> bool {
+        cur.as_ref().is_some_and(|l| {
+            l.jti == bound_lease.jti
+                && l.unit_id == bound_lease.unit_id
+                && l.exp_unix == bound_lease.exp_unix
+        })
+    };
+    if !lease_matches(&lease_rx.borrow()) {
+        return ChannelOutcome {
+            reason: "bound takeover lease was revoked before channel open".to_owned(),
+            error: Some(SupervisorErrorKind::Unauthorized),
+            bytes_to_guest: 0,
+            bytes_from_guest: 0,
+        };
+    }
+
+    let start_frame = ViewportRelayFrameV2::TakeoverStarted {
+        protocol_version: VIEWPORT_RELAY_PROTOCOL_VERSION_V2,
+        takeover_request_id: bound_lease.takeover_request_id.clone(),
+        exp_unix: bound_lease.exp_unix,
+        human_intent_secret: bound_lease.human_intent_secret.clone(),
+    };
+    if let Ok(encoded) = encode_line(&start_frame) {
+        let open_timeout = frame_timeout.min(remaining);
+        let written = tokio::time::timeout(open_timeout, async {
+            guest_wr.write_all(&encoded).await?;
+            guest_wr.flush().await
+        })
+        .await;
+        if !matches!(written, Ok(Ok(()))) {
+            return ChannelOutcome {
+                reason: "failed or timed out injecting TakeoverStarted into guest".to_owned(),
+                error: Some(SupervisorErrorKind::GuestUnreachable),
+                bytes_to_guest: 0,
+                bytes_from_guest: 0,
+            };
+        }
+        bytes_to_guest.fetch_add(encoded.len() as u64, Ordering::Relaxed);
+    }
+
+    let lease_deadline = tokio::time::sleep_until(lease_deadline_instant);
+
+    let lease_rx_guest = lease_rx.clone();
+    let lease_rx_client = lease_rx.clone();
+
+    let end = {
+        let lease_watch = async {
+            loop {
+                if lease_rx.changed().await.is_err() {
+                    return;
+                }
+                if !lease_matches(&lease_rx.borrow()) {
+                    return;
+                }
+            }
+        };
+
+        let to_guest = async {
+            let mut line = String::new();
+            loop {
+                match client_rd.fill_buf().await {
+                    Ok([]) => return ClientEnd::Eof,
+                    Ok(_) => {}
+                    Err(e) => return ClientEnd::ReadFailed(e),
+                }
+                line.clear();
+                let read = tokio::time::timeout(
+                    frame_timeout,
+                    read_capped_line(client_rd, &mut line, MAX_LINE),
+                )
+                .await;
+                match read {
+                    Err(_) => return ClientEnd::FrameTimeout,
+                    Ok(Ok(0)) => return ClientEnd::Eof,
+                    Ok(Ok(_)) => {}
+                    Ok(Err(e)) if e.kind() == std::io::ErrorKind::InvalidData => {
+                        return ClientEnd::Violation(format!(
+                            "client frame exceeds the {MAX_STREAM_LINE_BYTES}-byte line bound"
+                        ));
+                    }
+                    Ok(Err(e)) => return ClientEnd::ReadFailed(e),
+                }
+                let frame = match serde_json::from_str::<VsockChannelFrame>(line.trim_end()) {
+                    Ok(frame) => frame,
+                    Err(e) => return ClientEnd::Violation(format!("malformed client frame: {e}")),
+                };
+                match frame {
+                    VsockChannelFrame::Data { .. } => {
+                        let data = match frame.decode_data() {
+                            Ok(Some(data)) if !data.is_empty() => data,
+                            Ok(_) => return ClientEnd::Violation("empty data frame".to_owned()),
+                            Err(e) => {
+                                return ClientEnd::Violation(format!(
+                                    "client data frame rejected: {e}"
+                                ));
+                            }
+                        };
+                        let v2 = match ViewportRelayFrameV2::parse_and_validate(
+                            data.trim_ascii(),
+                            MAX_VIEWPORT_WIDTH,
+                            MAX_VIEWPORT_HEIGHT,
+                        ) {
+                            Ok(v2) => v2,
+                            Err(e) => {
+                                return ClientEnd::Violation(format!(
+                                    "port 53 rejected non-V2 or invalid viewport frame: {e}"
+                                ));
+                            }
+                        };
+                        // Enforce sender-role restrictions on Relay -> Guest:
+                        // drop forged TakeoverStarted/Ended; reject ViewportChunk from relay.
+                        match v2 {
+                            ViewportRelayFrameV2::TakeoverStarted { .. }
+                            | ViewportRelayFrameV2::TakeoverEnded { .. } => {
+                                continue;
+                            }
+                            ViewportRelayFrameV2::ViewportChunk { .. } => {
+                                return ClientEnd::Violation(
+                                    "relay may not send guest-only ViewportChunk frames".to_owned(),
+                                );
+                            }
+                            ViewportRelayFrameV2::Input { .. }
+                            | ViewportRelayFrameV2::Heartbeat { .. } => {}
+                        }
+                        let Ok(mut encoded) = serde_json::to_vec(&v2) else {
+                            return ClientEnd::Violation(
+                                "failed to serialize V2 frame".to_owned(),
+                            );
+                        };
+                        encoded.push(b'\n');
+                        // Re-verify lease identity and expiry immediately before writing to guest.
+                        if Instant::now() >= lease_deadline_instant
+                            || !lease_matches(&lease_rx_guest.borrow())
+                        {
+                            return ClientEnd::Closed;
+                        }
+                        let write = tokio::time::timeout(frame_timeout, async {
+                            guest_wr.write_all(&encoded).await?;
+                            guest_wr.flush().await
+                        })
+                        .await;
+                        match write {
+                            Ok(Ok(())) => {}
+                            Ok(Err(e)) => return ClientEnd::GuestWriteFailed(e),
+                            Err(_) => {
+                                return ClientEnd::GuestWriteFailed(std::io::Error::new(
+                                    std::io::ErrorKind::TimedOut,
+                                    "guest viewport write timed out",
+                                ));
+                            }
+                        }
+                        bytes_to_guest.fetch_add(encoded.len() as u64, Ordering::Relaxed);
+                        last_activity_ms.store(elapsed_ms(start), Ordering::Relaxed);
+                    }
+                    VsockChannelFrame::Closed { .. } => return ClientEnd::Closed,
+                    VsockChannelFrame::Opened { .. } | VsockChannelFrame::Error { .. } => {
+                        return ClientEnd::Violation(
+                            "unexpected supervisor-only frame from client".to_owned(),
+                        );
+                    }
+                    _ => return ClientEnd::Violation("unknown frame from client".to_owned()),
+                }
+            }
+        };
+
+        // Guest -> Relay: parse bounded NDJSON V2 lines and allow ONLY ViewportChunk / Heartbeat.
+        let to_client = async {
+            let mut guest_line = String::new();
+            loop {
+                guest_line.clear();
+                match read_capped_line(&mut guest_rd, &mut guest_line, MAX_LINE).await {
+                    Ok(0) => return GuestEnd::Closed,
+                    Ok(n) => {
+                        let v2 = match ViewportRelayFrameV2::parse_and_validate(
+                            guest_line.trim_end().as_bytes(),
+                            MAX_VIEWPORT_WIDTH,
+                            MAX_VIEWPORT_HEIGHT,
+                        ) {
+                            Ok(v2) => v2,
+                            Err(e) => {
+                                return GuestEnd::ReadFailed(std::io::Error::new(
+                                    std::io::ErrorKind::InvalidData,
+                                    format!("guest emitted invalid V2 viewport frame: {e}"),
+                                ));
+                            }
+                        };
+                        if !matches!(
+                            v2,
+                            ViewportRelayFrameV2::ViewportChunk { .. }
+                                | ViewportRelayFrameV2::Heartbeat { .. }
+                        ) {
+                            return GuestEnd::ReadFailed(std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                "guest emitted disallowed viewport frame type",
+                            ));
+                        }
+                        let Ok(frame) = VsockChannelFrame::data(guest_line.as_bytes()) else {
+                            return GuestEnd::ReadFailed(std::io::Error::other(
+                                "guest viewport chunk exceeded bound",
+                            ));
+                        };
+                        // Re-verify lease identity and expiry immediately before writing to client.
+                        if Instant::now() >= lease_deadline_instant
+                            || !lease_matches(&lease_rx_client.borrow())
+                        {
+                            return GuestEnd::Closed;
+                        }
+                        match write_line_within(client_wr, &frame, frame_timeout).await {
+                            Ok(()) => {}
+                            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
+                                return GuestEnd::ClientStalled;
+                            }
+                            Err(_) => return GuestEnd::ClientGone,
+                        }
+                        bytes_from_guest.fetch_add(n as u64, Ordering::Relaxed);
+                        last_activity_ms.store(elapsed_ms(start), Ordering::Relaxed);
+                    }
+                    Err(e) => return GuestEnd::ReadFailed(e),
+                }
+            }
+        };
+
+        let idle = async {
+            let idle_ms = millis(limits.channel_idle_timeout);
+            loop {
+                tokio::time::sleep(Duration::from_millis(idle_ms.clamp(10, 500))).await;
+                let now_ms = elapsed_ms(start);
+                let last = last_activity_ms.load(Ordering::Relaxed);
+                if now_ms.saturating_sub(last) >= idle_ms {
+                    return;
+                }
+            }
+        };
+
+        let lifetime = tokio::time::sleep(limits.channel_lifetime);
+
+        tokio::select! {
+            c = to_guest => ChannelEnd::Client(c),
+            g = to_client => ChannelEnd::Guest(g),
+            () = lease_watch => ChannelEnd::Lifetime,
+            () = lease_deadline => ChannelEnd::Lifetime,
+            () = idle => ChannelEnd::Idle,
+            () = lifetime => ChannelEnd::Lifetime,
+        }
+    };
+
+    // Unconditionally inject TakeoverEnded into the guest before tearing down both halves.
+    let end_frame = ViewportRelayFrameV2::TakeoverEnded {
+        protocol_version: VIEWPORT_RELAY_PROTOCOL_VERSION_V2,
+        takeover_request_id: bound_lease.takeover_request_id,
+    };
+    if let Ok(encoded) = encode_line(&end_frame) {
+        let _ = tokio::time::timeout(
+            limits.notify_timeout,
+            async {
+                let _ = guest_wr.write_all(&encoded).await;
+                let _ = guest_wr.flush().await;
+            },
+        )
+        .await;
+    }
+
+    drop(guest_rd);
+    drop(guest_wr);
+
+    let (reason, error, notify) = match end {
+        ChannelEnd::Client(ClientEnd::Closed) => (
+            "client closed viewport channel".to_owned(),
+            None,
+            Some(VsockChannelFrame::Closed {
+                reason: "client closed".to_owned(),
+            }),
+        ),
+        ChannelEnd::Client(ClientEnd::Eof) => ("client disconnected".to_owned(), None, None),
+        ChannelEnd::Client(ClientEnd::Violation(msg)) => (
+            msg.clone(),
+            Some(SupervisorErrorKind::InvalidRequest),
+            Some(VsockChannelFrame::Error {
+                kind: SupervisorErrorKind::InvalidRequest,
+                message: msg,
+            }),
+        ),
+        ChannelEnd::Client(ClientEnd::FrameTimeout) => (
+            "client frame timed out".to_owned(),
+            Some(SupervisorErrorKind::Timeout),
+            Some(VsockChannelFrame::Error {
+                kind: SupervisorErrorKind::Timeout,
+                message: "client frame timed out".to_owned(),
+            }),
+        ),
+        ChannelEnd::Client(ClientEnd::ReadFailed(e)) => (
+            format!("client read failed: {e}"),
+            Some(SupervisorErrorKind::Internal),
+            None,
+        ),
+        ChannelEnd::Client(ClientEnd::GuestWriteFailed(e)) => (
+            format!("guest write failed: {e}"),
+            Some(SupervisorErrorKind::GuestUnreachable),
+            Some(VsockChannelFrame::Error {
+                kind: SupervisorErrorKind::GuestUnreachable,
+                message: format!("guest write failed: {e}"),
+            }),
+        ),
+        ChannelEnd::Guest(GuestEnd::Closed) => (
+            "guest closed viewport channel".to_owned(),
+            None,
+            Some(VsockChannelFrame::Closed {
+                reason: "guest closed".to_owned(),
+            }),
+        ),
+        ChannelEnd::Guest(GuestEnd::ReadFailed(e)) => (
+            format!("guest read failed: {e}"),
+            Some(SupervisorErrorKind::GuestUnreachable),
+            Some(VsockChannelFrame::Error {
+                kind: SupervisorErrorKind::GuestUnreachable,
+                message: format!("guest read failed: {e}"),
+            }),
+        ),
+        ChannelEnd::Guest(GuestEnd::ClientGone | GuestEnd::ClientStalled) => {
+            ("client stalled or disconnected".to_owned(), None, None)
+        }
+        ChannelEnd::Idle => (
+            "viewport channel idle timeout".to_owned(),
+            Some(SupervisorErrorKind::Timeout),
+            Some(VsockChannelFrame::Error {
+                kind: SupervisorErrorKind::Timeout,
+                message: "viewport channel idle timeout".to_owned(),
+            }),
+        ),
+        ChannelEnd::Lifetime => (
+            "viewport channel lifetime exceeded".to_owned(),
+            Some(SupervisorErrorKind::Timeout),
+            Some(VsockChannelFrame::Error {
+                kind: SupervisorErrorKind::Timeout,
+                message: "viewport channel lifetime exceeded".to_owned(),
+            }),
+        ),
+    };
+
+    if let Some(frame) = notify {
+        let _ = write_line_within(client_wr, &frame, limits.notify_timeout).await;
+    }
+
+    ChannelOutcome {
+        reason,
+        error,
+        bytes_to_guest: bytes_to_guest.load(Ordering::Relaxed),
+        bytes_from_guest: bytes_from_guest.load(Ordering::Relaxed),
+    }
 }
 
 /// Relay raw bytes between the IPC client and an open guest connection.

@@ -12,6 +12,7 @@ members = [
   "crates/ne-seal",
   "crates/ne-supervisor",
   "crates/ne-guest-agent",
+  "crates/ne-browser-guest",
   "crates/ne-image",
   "crates/ne-api",
   "crates/ne-dns-filter",
