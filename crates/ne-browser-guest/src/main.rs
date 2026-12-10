@@ -28,6 +28,36 @@ struct Cli {
     chromium_bin: String,
 }
 
+#[cfg(target_os = "linux")]
+struct NoopLinuxExecutor;
+
+#[cfg(target_os = "linux")]
+impl ne_browser_guest::runtime::BrowserToolExecutor for NoopLinuxExecutor {
+    fn resolve_fill_element(
+        &self,
+        _ref_id: &str,
+    ) -> Option<ne_browser_guest::ResolvedFillElement> {
+        None
+    }
+
+    fn execute(
+        &self,
+        _req: &ne_protocol::browser_tool::BrowserToolRequest,
+        _verified_fill_element: Option<&ne_browser_guest::ResolvedFillElement>,
+    ) -> ne_protocol::browser_tool::BrowserToolResponse {
+        ne_protocol::browser_tool::BrowserToolResponse {
+            ok: false,
+            error_code: Some("CDP_NOT_ATTACHED".to_owned()),
+            message: Some(
+                "Chromium --remote-debugging-pipe backend not yet attached".to_owned(),
+            ),
+            untrusted_page_content: None,
+            screenshot_png_b64: None,
+            held_capture_id: None,
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
@@ -68,34 +98,9 @@ async fn main() -> anyhow::Result<()> {
             ),
         ));
 
-        struct NoopLinuxExecutor;
-        impl ne_browser_guest::runtime::BrowserToolExecutor for NoopLinuxExecutor {
-            fn resolve_fill_element(
-                &self,
-                _ref_id: &str,
-            ) -> Option<ne_browser_guest::ResolvedFillElement> {
-                None
-            }
-            fn execute(
-                &self,
-                _req: &ne_protocol::browser_tool::BrowserToolRequest,
-                _verified_fill_element: Option<&ne_browser_guest::ResolvedFillElement>,
-            ) -> ne_protocol::browser_tool::BrowserToolResponse {
-                ne_protocol::browser_tool::BrowserToolResponse {
-                    ok: false,
-                    error_code: Some("CDP_NOT_ATTACHED".to_owned()),
-                    message: Some(
-                        "Chromium --remote-debugging-pipe backend not yet attached".to_owned(),
-                    ),
-                    untrusted_page_content: None,
-                    screenshot_png_b64: None,
-                    held_capture_id: None,
-                }
-            }
-        }
-
-        let tool_listener = VsockListener::bind(VsockAddr::new(VMADDR_CID_ANY, cli.tool_vsock_port))?;
-        let viewport_listener =
+        let mut tool_listener =
+            VsockListener::bind(VsockAddr::new(VMADDR_CID_ANY, cli.tool_vsock_port))?;
+        let mut viewport_listener =
             VsockListener::bind(VsockAddr::new(VMADDR_CID_ANY, cli.viewport_vsock_port))?;
         tracing::info!(
             tool_port = cli.tool_vsock_port,
