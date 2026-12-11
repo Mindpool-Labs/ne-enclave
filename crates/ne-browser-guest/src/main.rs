@@ -26,6 +26,9 @@ struct Cli {
     /// Path to the pinned Chromium binary inside the guest rootfs.
     #[arg(long, default_value = "/usr/bin/chromium")]
     chromium_bin: String,
+    /// Disable spawning Chromium (testing/diagnostic mode only).
+    #[arg(long, default_value_t = false)]
+    no_chromium: bool,
 }
 
 #[cfg(target_os = "linux")]
@@ -107,7 +110,13 @@ async fn main() -> anyhow::Result<()> {
             viewport_port = cli.viewport_vsock_port,
             "ne-browser-guest listening on vsock ports"
         );
-        let executor = Arc::new(NoopLinuxExecutor);
+        let executor: Arc<dyn ne_browser_guest::runtime::BrowserToolExecutor> = if cli.no_chromium {
+            Arc::new(NoopLinuxExecutor)
+        } else {
+            Arc::new(ne_browser_guest::executor::ChromiumPipeExecutor::spawn(
+                &cfg,
+            )?)
+        };
         let tool_state = Arc::clone(&state);
         let tool_task = tokio::spawn(async move {
             while let Ok((stream, _)) = tool_listener.accept().await {

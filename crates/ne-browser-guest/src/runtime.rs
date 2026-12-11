@@ -167,7 +167,7 @@ pub async fn serve_tool_stream<S, E>(
 ) -> io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
-    E: BrowserToolExecutor,
+    E: BrowserToolExecutor + ?Sized,
 {
     let (read_half, mut write_half) = tokio::io::split(stream);
     let mut reader = BufReader::new(read_half);

@@ -32,8 +32,7 @@ RUN printf '%s\n' \
     '  "PasswordManagerEnabled": false,' \
     '  "AutofillAddressEnabled": false,' \
     '  "AutofillCreditCardEnabled": false,' \
-    '  "DefaultPopupsSetting": 2,' \
-    '  "DeveloperToolsAvailability": 2' \
+    '  "DefaultPopupsSetting": 2' \
     '}' > /etc/chromium/policies/managed/enclave-policy.json \
     && chmod 0444 /etc/chromium/policies/managed/enclave-policy.json
 
