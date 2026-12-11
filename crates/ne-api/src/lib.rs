@@ -38,7 +38,7 @@ use std::time::Duration;
 use anyhow::Context;
 use axum::Router;
 use ne_protocol::grpc::runtime::v1::runtime_server::RuntimeServer;
-use tonic::transport::{Server, ServerTlsConfig};
+use tonic::transport::Server;
 
 use crate::auth::ApiKeyStore;
 use crate::core::RuntimeCore;
@@ -85,9 +85,11 @@ fn make_grpc_auth_interceptor(
 /// on both listeners.
 ///
 /// # Preconditions
-/// When `tls = Some`, this installs the process-default rustls crypto
-/// provider (ring) idempotently before building any server TLS config —
-/// direct callers need not call `tls::install_crypto_provider` themselves.
+/// When `tls = Some`, both listeners build their rustls config from an
+/// explicit provider for the configured [`tls::PqTlsPolicy`]; a policy this
+/// build cannot honor fails here, before any listener binds. This also
+/// installs the process-default provider idempotently for the rustls
+/// clients that read it.
 pub async fn run(
     core: Arc<RuntimeCore>,
     grpc_bind: SocketAddr,
@@ -95,9 +97,8 @@ pub async fn run(
     auth: Option<Arc<ApiKeyStore>>,
     tls: Option<TlsConfig>,
 ) -> anyhow::Result<()> {
-    // run() is public; building a rustls server config (gRPC ServerTlsConfig /
-    // axum-server RustlsConfig) requires a process-default crypto provider.
-    // Install ring idempotently here so direct callers need not remember to.
+    // The listeners use explicit providers; the process default serves the
+    // rustls clients (tonic, reqwest) that call `ClientConfig::builder()`.
     if tls.is_some() {
         tls::install_crypto_provider();
     }
@@ -111,18 +112,17 @@ pub async fn run(
     // Build per-transport TLS objects up front from the shared material.
     let grpc_tls = tls
         .as_ref()
-        .map(|t| ServerTlsConfig::new().identity(t.tonic_identity()));
-    let rest_tls = if let Some(t) = tls.as_ref() {
-        Some(
-            t.axum_rustls_config()
-                .await
-                .context("building REST TLS config")?,
-        )
-    } else {
-        None
-    };
+        .map(TlsConfig::grpc_acceptor)
+        .transpose()
+        .context("building gRPC TLS config")?;
+    let rest_tls = tls
+        .as_ref()
+        .map(TlsConfig::axum_rustls_config)
+        .transpose()
+        .context("building REST TLS config")?;
 
-    let grpc_fut = serve_grpc(Arc::clone(&core), grpc_bind, auth, grpc_tls);
+    // Boxed: the TLS accept path makes this future large.
+    let grpc_fut = Box::pin(serve_grpc(Arc::clone(&core), grpc_bind, auth, grpc_tls));
     let rest_fut = serve_rest(router, rest_bind, rest_tls);
     tokio::try_join!(grpc_fut, rest_fut)?;
     Ok(())
@@ -133,29 +133,32 @@ async fn serve_grpc(
     core: Arc<RuntimeCore>,
     bind: SocketAddr,
     auth: Option<Arc<ApiKeyStore>>,
-    tls: Option<ServerTlsConfig>,
+    tls: Option<tokio_rustls::TlsAcceptor>,
 ) -> anyhow::Result<()> {
     let svc = RuntimeServer::new(RuntimeService::new(core))
         .max_decoding_message_size(TRANSPORT_MAX_MESSAGE_BYTES)
         .max_encoding_message_size(TRANSPORT_MAX_MESSAGE_BYTES);
 
     let mut builder = Server::builder();
-    if let Some(t) = tls {
-        builder = builder.tls_config(t).context("applying gRPC TLS config")?;
-    }
-
-    let res = match auth {
+    let router = match auth {
         Some(store) => {
             let interceptor = make_grpc_auth_interceptor(store);
-            builder
-                .add_service(tonic::service::interceptor::InterceptedService::new(
-                    svc,
-                    interceptor,
-                ))
-                .serve(bind)
-                .await
+            builder.add_service(tonic::service::interceptor::InterceptedService::new(
+                svc,
+                interceptor,
+            ))
         }
-        None => builder.add_service(svc).serve(bind).await,
+        None => builder.add_service(svc),
+    };
+
+    // TLS is terminated by our own acceptor, so the server config comes from
+    // an explicit provider rather than tonic's process-default builder.
+    let res = match tls {
+        Some(acceptor) => {
+            let incoming = tls::tls_incoming(bind, acceptor).await?;
+            router.serve_with_incoming(incoming).await
+        }
+        None => router.serve(bind).await,
     };
     res.context("gRPC server terminated with error")
 }
