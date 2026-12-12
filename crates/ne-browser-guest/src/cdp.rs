@@ -202,7 +202,10 @@ mod tests {
             method: "POST".to_owned(),
             url: "https://tickets.example.gov/api/v1/tickets/close".to_owned(),
             has_user_gesture: false,
-            headers: vec![("X-NE-Intent-Token".to_owned(), "forged-by-page-js".to_owned())],
+            headers: vec![(
+                "X-NE-Intent-Token".to_owned(),
+                "forged-by-page-js".to_owned(),
+            )],
         };
         let decision = injector.on_request_paused(&forged, 1_800_000_000);
         assert!(!decision.attached_intent_token);

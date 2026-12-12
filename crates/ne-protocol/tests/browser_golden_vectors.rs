@@ -29,8 +29,8 @@ fn golden_commitment_input() -> MutationCommitmentInputV1 {
         method: "POST".to_owned(),
         canonical_origin: "https://tickets.example.gov".to_owned(),
         exact_canonical_path: "/api/v1/tickets/close".to_owned(),
-        canonical_query_sha256:
-            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".to_owned(),
+        canonical_query_sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+            .to_owned(),
         content_type: "application/json".to_owned(),
         allowlisted_headers_sha256: "11".repeat(32),
         selected_credential_id: Some("portal-oidc".to_owned()),
@@ -44,8 +44,7 @@ fn golden_v1_mutation_commitment_digest_is_pinned() {
     let hex_digest = compute_mutation_commitment_v1_hex(&golden_commitment_input())
         .expect("golden commitment computes");
     assert_eq!(
-        hex_digest,
-        "269afa179fb699e5a04e6d008d93cbc74cde33882bdd64769711b3df184b82b5",
+        hex_digest, "269afa179fb699e5a04e6d008d93cbc74cde33882bdd64769711b3df184b82b5",
         "update cross-repo golden pin only on intentional V2 protocol bump"
     );
 }
@@ -95,7 +94,9 @@ fn golden_canonical_browser_tool_requests_and_static_classes() {
     for (json, expected_class) in cases {
         let parsed: BrowserToolRequest =
             serde_json::from_str(json).expect("canonical golden tool JSON must parse");
-        parsed.validate().expect("canonical golden tool must validate");
+        parsed
+            .validate()
+            .expect("canonical golden tool must validate");
         assert_eq!(parsed.static_class(), expected_class);
     }
 }

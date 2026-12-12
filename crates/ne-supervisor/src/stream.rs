@@ -834,9 +834,7 @@ where
                             | ViewportRelayFrameV2::Heartbeat { .. } => {}
                         }
                         let Ok(mut encoded) = serde_json::to_vec(&v2) else {
-                            return ClientEnd::Violation(
-                                "failed to serialize V2 frame".to_owned(),
-                            );
+                            return ClientEnd::Violation("failed to serialize V2 frame".to_owned());
                         };
                         encoded.push(b'\n');
                         // Re-verify lease identity and expiry immediately before writing to guest.
@@ -961,13 +959,10 @@ where
         takeover_request_id: bound_lease.takeover_request_id,
     };
     if let Ok(encoded) = encode_line(&end_frame) {
-        let _ = tokio::time::timeout(
-            limits.notify_timeout,
-            async {
-                let _ = guest_wr.write_all(&encoded).await;
-                let _ = guest_wr.flush().await;
-            },
-        )
+        let _ = tokio::time::timeout(limits.notify_timeout, async {
+            let _ = guest_wr.write_all(&encoded).await;
+            let _ = guest_wr.flush().await;
+        })
         .await;
     }
 

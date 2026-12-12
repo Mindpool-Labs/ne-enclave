@@ -116,9 +116,9 @@ impl BrowserToolExecutor for ChromiumPipeExecutor {
         {
             return err_resp("CDP_DISCONNECTED", "Chromium CDP actor channel closed");
         }
-        reply_rx.recv_timeout(CDP_CALL_TIMEOUT).unwrap_or_else(|_| {
-            err_resp("CDP_TIMEOUT", "Chromium CDP command timed out")
-        })
+        reply_rx
+            .recv_timeout(CDP_CALL_TIMEOUT)
+            .unwrap_or_else(|_| err_resp("CDP_TIMEOUT", "Chromium CDP command timed out"))
     }
 }
 
@@ -236,7 +236,9 @@ async fn run_cdp_actor(
     let mut child = match cmd.spawn() {
         Ok(child) => child,
         Err(e) => {
-            let _ = ready_tx.send(Err(anyhow!("failed to spawn Chromium ({binary_path}): {e}")));
+            let _ = ready_tx.send(Err(anyhow!(
+                "failed to spawn Chromium ({binary_path}): {e}"
+            )));
             return;
         }
     };
@@ -273,7 +275,9 @@ async fn run_cdp_actor(
             .ok_or_else(|| anyhow!("Target.attachToTarget missing sessionId"))?
             .clone_into(&mut client.session_id);
         let sid = client.session_id.clone();
-        client.send_command(Some(&sid), "Page.enable", json!({})).await?;
+        client
+            .send_command(Some(&sid), "Page.enable", json!({}))
+            .await?;
         client
             .send_command(Some(&sid), "Runtime.enable", json!({}))
             .await?;
@@ -511,11 +515,15 @@ async fn execute_request(client: &mut CdpClient, req: &BrowserToolRequest) -> Br
                         .and_then(Value::as_str)
                         .unwrap_or_default()
                         .to_owned();
-                    let held_capture_id = serde_json::from_str::<Value>(&text)
-                        .ok()
-                        .and_then(|v| v.get("capture_id").and_then(Value::as_str).map(str::to_owned));
+                    let held_capture_id = serde_json::from_str::<Value>(&text).ok().and_then(|v| {
+                        v.get("capture_id")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned)
+                    });
                     BrowserToolResponse {
-                        ok: (200..300).contains(&status) || status == 428 || held_capture_id.is_some(),
+                        ok: (200..300).contains(&status)
+                            || status == 428
+                            || held_capture_id.is_some(),
                         error_code: if status == 428 || held_capture_id.is_some() {
                             Some("MUTATION_HELD".to_owned())
                         } else if (200..300).contains(&status) {

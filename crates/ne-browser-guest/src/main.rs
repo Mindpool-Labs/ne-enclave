@@ -36,10 +36,7 @@ struct NoopLinuxExecutor;
 
 #[cfg(target_os = "linux")]
 impl ne_browser_guest::runtime::BrowserToolExecutor for NoopLinuxExecutor {
-    fn resolve_fill_element(
-        &self,
-        _ref_id: &str,
-    ) -> Option<ne_browser_guest::ResolvedFillElement> {
+    fn resolve_fill_element(&self, _ref_id: &str) -> Option<ne_browser_guest::ResolvedFillElement> {
         None
     }
 
@@ -51,9 +48,7 @@ impl ne_browser_guest::runtime::BrowserToolExecutor for NoopLinuxExecutor {
         ne_protocol::browser_tool::BrowserToolResponse {
             ok: false,
             error_code: Some("CDP_NOT_ATTACHED".to_owned()),
-            message: Some(
-                "Chromium --remote-debugging-pipe backend not yet attached".to_owned(),
-            ),
+            message: Some("Chromium --remote-debugging-pipe backend not yet attached".to_owned()),
             untrusted_page_content: None,
             screenshot_png_b64: None,
             held_capture_id: None,

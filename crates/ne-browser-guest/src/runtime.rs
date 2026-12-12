@@ -317,9 +317,7 @@ fn unix_now_secs() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ne_protocol::browser_workspace::{
-        BrowserInputEventV2, VIEWPORT_RELAY_PROTOCOL_VERSION_V2,
-    };
+    use ne_protocol::browser_workspace::{BrowserInputEventV2, VIEWPORT_RELAY_PROTOCOL_VERSION_V2};
 
     struct MockExecutor;
 

@@ -86,10 +86,7 @@ pub fn validate_offline_navigation_url(
             "origin not in workspace allowlist",
         ));
     }
-    let path_only = path_and_query
-        .split(['?', '#'])
-        .next()
-        .unwrap_or("/");
+    let path_only = path_and_query.split(['?', '#']).next().unwrap_or("/");
     let canonical_path = normalize_canonical_path(path_only)
         .map_err(|_| GuestBrowserPolicyError::BlockedUrl("non-canonical URL path"))?;
     Ok((canonical_origin, canonical_path))

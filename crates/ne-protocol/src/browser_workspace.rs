@@ -1082,13 +1082,12 @@ impl ViewportRelayFrameV2 {
                         "v2 viewport chunk dimensions exceed bounds",
                     ));
                 }
-                let _ = decode_bounded_chunk(data_b64, MAX_VIEWPORT_V2_CHUNK_BYTES).map_err(
-                    |_| {
+                let _ =
+                    decode_bounded_chunk(data_b64, MAX_VIEWPORT_V2_CHUNK_BYTES).map_err(|_| {
                         BrowserWorkspaceError::InvalidFrame(
                             "v2 viewport chunk base64 invalid or exceeds 64 KiB",
                         )
-                    },
-                )?;
+                    })?;
             }
             Self::Input { event, .. } => {
                 event.validate(clamped_w, clamped_h)?;
@@ -1133,8 +1132,9 @@ impl ViewportRelayFrameV2 {
         max_width: u16,
         max_height: u16,
     ) -> Result<Self, BrowserWorkspaceError> {
-        let frame: Self = serde_json::from_slice(raw)
-            .map_err(|_| BrowserWorkspaceError::InvalidFrame("malformed or non-V2 viewport frame"))?;
+        let frame: Self = serde_json::from_slice(raw).map_err(|_| {
+            BrowserWorkspaceError::InvalidFrame("malformed or non-V2 viewport frame")
+        })?;
         frame.validate(max_width, max_height)?;
         Ok(frame)
     }

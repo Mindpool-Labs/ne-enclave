@@ -671,7 +671,10 @@ where
                 &method_str,
                 Decision::Blocked { detection_count: 0 },
             );
-            return error_response(StatusCode::FORBIDDEN, "https:// only when browser gate is enabled");
+            return error_response(
+                StatusCode::FORBIDDEN,
+                "https:// only when browser gate is enabled",
+            );
         };
         let Some(header_pairs) = headers_to_pairs(&headers) else {
             state.record_decision(
@@ -805,26 +808,26 @@ where
                     );
                     return error_response(StatusCode::BAD_REQUEST, "invalid sanitized header");
                 };
-                let post_cred: Option<String> = match state.credentials.apply(
-                    &authority,
-                    transport.channel(),
-                    &mut rebuilt,
-                ) {
-                    CredentialOutcome::NoMatch => None,
-                    CredentialOutcome::Rewritten { mut rules } => {
-                        rules.sort();
-                        Some(rules.join(","))
-                    }
-                    CredentialOutcome::Denied { .. } => {
-                        state.record_decision(
-                            &host,
-                            &path,
-                            &method_str,
-                            Decision::Blocked { detection_count: 0 },
-                        );
-                        return credential_blocked_response();
-                    }
-                };
+                let post_cred: Option<String> =
+                    match state
+                        .credentials
+                        .apply(&authority, transport.channel(), &mut rebuilt)
+                    {
+                        CredentialOutcome::NoMatch => None,
+                        CredentialOutcome::Rewritten { mut rules } => {
+                            rules.sort();
+                            Some(rules.join(","))
+                        }
+                        CredentialOutcome::Denied { .. } => {
+                            state.record_decision(
+                                &host,
+                                &path,
+                                &method_str,
+                                Decision::Blocked { detection_count: 0 },
+                            );
+                            return credential_blocked_response();
+                        }
+                    };
                 if post_cred.as_deref() != held.selected_credential_id() {
                     warn!(
                         host = %host,

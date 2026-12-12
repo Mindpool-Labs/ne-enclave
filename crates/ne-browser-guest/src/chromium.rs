@@ -64,7 +64,10 @@ impl HardenedChromiumConfig {
             "--headless=new".to_owned(),
             "--remote-debugging-pipe".to_owned(),
             format!("--user-data-dir={}", self.profile_dir),
-            format!("--window-size={},{}", self.viewport_width, self.viewport_height),
+            format!(
+                "--window-size={},{}",
+                self.viewport_width, self.viewport_height
+            ),
             "--disable-extensions".to_owned(),
             "--disable-sync".to_owned(),
             "--disable-background-networking".to_owned(),
@@ -99,7 +102,11 @@ mod tests {
         };
         let args = cfg.build_args().expect("args");
         assert!(args.iter().any(|a| a == "--remote-debugging-pipe"));
-        assert!(!args.iter().any(|a| a.starts_with("--remote-debugging-port")));
+        assert!(
+            !args
+                .iter()
+                .any(|a| a.starts_with("--remote-debugging-port"))
+        );
         assert!(!args.iter().any(|a| a == "--no-sandbox"));
         assert!(args.iter().any(|a| a == "--disable-quic"));
         assert!(args.iter().any(|a| a == "--proxy-bypass-list=<-loopback>"));

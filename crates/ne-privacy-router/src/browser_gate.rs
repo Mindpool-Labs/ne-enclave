@@ -730,10 +730,9 @@ impl BrowserMutationGate {
             ));
         }
         if intent.expected_content_type == "multipart/form-data" {
-            let valid_sha = intent
-                .expected_upload_sha256
-                .as_deref()
-                .is_some_and(|s| s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+            let valid_sha = intent.expected_upload_sha256.as_deref().is_some_and(|s| {
+                s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            });
             if !valid_sha {
                 return Err(BrowserGateError::InvalidMutationRequest(
                     "multipart upload intent requires a 64-char lowercase hex expected_upload_sha256",
@@ -841,9 +840,8 @@ impl BrowserMutationGate {
             }
         };
 
-        let normalized_path = normalize_canonical_path(req.raw_path).map_err(|_| {
-            BrowserGateError::InvalidMutationRequest("non-canonical mutation path")
-        })?;
+        let normalized_path = normalize_canonical_path(req.raw_path)
+            .map_err(|_| BrowserGateError::InvalidMutationRequest("non-canonical mutation path"))?;
         if req.canonical_origin != intent.exact_origin
             || normalized_path != intent.exact_canonical_path
             || req.method != intent.method
@@ -972,9 +970,10 @@ impl BrowserMutationGate {
             body_sha256,
             verified_upload_part_sha256: verified_upload_part_sha256.clone(),
         };
-        let commitment_v1_hex = compute_mutation_commitment_v1_hex(&commitment_input).map_err(
-            |_| BrowserGateError::InvalidMutationRequest("failed to compute V1 commitment"),
-        )?;
+        let commitment_v1_hex =
+            compute_mutation_commitment_v1_hex(&commitment_input).map_err(|_| {
+                BrowserGateError::InvalidMutationRequest("failed to compute V1 commitment")
+            })?;
 
         let summary = ProxyDerivedApprovalSummary {
             capture_id: capture_id.clone(),
@@ -1346,15 +1345,18 @@ fn parse_strict_single_file_multipart(
     let close = format!("\r\n--{boundary}--");
     let inner_delim = format!("\r\n--{boundary}\r\n");
 
-    let rest = body.strip_prefix(open.as_bytes()).ok_or(
-        BrowserGateError::InvalidMutationRequest("multipart body must start with exact boundary"),
-    )?;
+    let rest =
+        body.strip_prefix(open.as_bytes())
+            .ok_or(BrowserGateError::InvalidMutationRequest(
+                "multipart body must start with exact boundary",
+            ))?;
     let trimmed = rest.strip_suffix(b"\r\n").unwrap_or(rest);
-    let part = trimmed.strip_suffix(close.as_bytes()).ok_or(
-        BrowserGateError::InvalidMutationRequest(
-            "multipart body must end with exact closing boundary",
-        ),
-    )?;
+    let part =
+        trimmed
+            .strip_suffix(close.as_bytes())
+            .ok_or(BrowserGateError::InvalidMutationRequest(
+                "multipart body must end with exact closing boundary",
+            ))?;
     if find_subslice(part, inner_delim.as_bytes()).is_some()
         || find_subslice(part, close.as_bytes()).is_some()
     {
@@ -1363,12 +1365,11 @@ fn parse_strict_single_file_multipart(
         ));
     }
 
-    let sep = find_subslice(part, b"\r\n\r\n").ok_or(
-        BrowserGateError::InvalidMutationRequest("multipart part missing header separator"),
-    )?;
-    let header_str = std::str::from_utf8(&part[..sep]).map_err(|_| {
-        BrowserGateError::InvalidMutationRequest("non-UTF-8 multipart headers")
-    })?;
+    let sep = find_subslice(part, b"\r\n\r\n").ok_or(BrowserGateError::InvalidMutationRequest(
+        "multipart part missing header separator",
+    ))?;
+    let header_str = std::str::from_utf8(&part[..sep])
+        .map_err(|_| BrowserGateError::InvalidMutationRequest("non-UTF-8 multipart headers"))?;
     let part_body = &part[sep + 4..];
 
     let mut part_name: Option<String> = None;
@@ -1638,7 +1639,10 @@ mod tests {
 
         let hdrs = vec![
             ("Host".to_owned(), "tickets.example.gov".to_owned()),
-            ("X-NE-Intent-Token".to_owned(), "should-be-stripped".to_owned()),
+            (
+                "X-NE-Intent-Token".to_owned(),
+                "should-be-stripped".to_owned(),
+            ),
         ];
         let sanitized = validate_unattended_read(
             "GET",
@@ -1650,9 +1654,11 @@ mod tests {
             &routes,
         )
         .expect("sanitized");
-        assert!(!sanitized
-            .iter()
-            .any(|(k, _)| k.eq_ignore_ascii_case(INTENT_TOKEN_HEADER)));
+        assert!(
+            !sanitized
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case(INTENT_TOKEN_HEADER))
+        );
 
         // Undeclared header rejected fail-closed.
         let bad_hdrs = vec![("X-Exfil".to_owned(), "secret".to_owned())];

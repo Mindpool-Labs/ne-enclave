@@ -286,15 +286,12 @@ impl GuestBrowserSession {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ne_protocol::browser_workspace::{
-        BrowserInputEventV2, VIEWPORT_RELAY_PROTOCOL_VERSION_V2,
-    };
+    use ne_protocol::browser_workspace::{BrowserInputEventV2, VIEWPORT_RELAY_PROTOCOL_VERSION_V2};
 
     #[test]
     fn takeover_fences_agent_tools_enforces_expiry_and_guards_fill() {
         let now = 1_800_000_000;
-        let mut session =
-            GuestBrowserSession::new(vec!["https://tickets.example.gov".to_owned()]);
+        let mut session = GuestBrowserSession::new(vec!["https://tickets.example.gov".to_owned()]);
         let input_frame = ViewportRelayFrameV2::Input {
             protocol_version: VIEWPORT_RELAY_PROTOCOL_VERSION_V2,
             seq: 1,
@@ -323,9 +320,11 @@ mod tests {
         assert_eq!(fenced.error_code.as_deref(), Some("TAKEOVER_ACTIVE"));
 
         // Expiry clears takeover state fail-closed.
-        assert!(session
-            .handle_viewport_frame(&input_frame, now + 60)
-            .is_err());
+        assert!(
+            session
+                .handle_viewport_frame(&input_frame, now + 60)
+                .is_err()
+        );
         assert!(!session.is_takeover_active_at(now + 60));
 
         // Password fill refused; unresolved fill refused; popup refused.

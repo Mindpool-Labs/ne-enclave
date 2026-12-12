@@ -54,10 +54,7 @@ struct TakeoverLeaseRegistry {
 
 impl TakeoverLeaseRegistry {
     fn set(&self, workspace_id: &str, lease: Option<ActiveTakeoverLease>) {
-        let mut map = self
-            .channels
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut map = self.channels.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(tx) = map.get(workspace_id) {
             // `send_replace` updates stored value unconditionally even with zero active receivers.
             let _ = tx.send_replace(lease);
@@ -68,10 +65,7 @@ impl TakeoverLeaseRegistry {
     }
 
     fn revoke_if_jti(&self, workspace_id: &str, expected_jti: &str) -> bool {
-        let map = self
-            .channels
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let map = self.channels.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(tx) = map.get(workspace_id) {
             let should_clear = tx
                 .borrow()
@@ -86,28 +80,19 @@ impl TakeoverLeaseRegistry {
     }
 
     fn current(&self, workspace_id: &str) -> Option<ActiveTakeoverLease> {
-        let map = self
-            .channels
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let map = self.channels.lock().unwrap_or_else(PoisonError::into_inner);
         map.get(workspace_id).and_then(|tx| tx.borrow().clone())
     }
 
     fn subscribe(&self, workspace_id: &str) -> watch::Receiver<Option<ActiveTakeoverLease>> {
-        let mut map = self
-            .channels
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut map = self.channels.lock().unwrap_or_else(PoisonError::into_inner);
         map.entry(workspace_id.to_owned())
             .or_insert_with(|| watch::channel(None).0)
             .subscribe()
     }
 
     fn clear(&self, workspace_id: &str) {
-        let mut map = self
-            .channels
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut map = self.channels.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(tx) = map.remove(workspace_id) {
             let _ = tx.send_replace(None);
         }
@@ -825,54 +810,51 @@ impl Dispatcher {
         req: SupervisorRequest,
     ) -> SupervisorResponse {
         match (role, &req) {
-            (
-                SocketRole::BrowserTool,
-                SupervisorRequest::Ping | SupervisorRequest::SetTakeoverLease(_),
-            )
-            | (SocketRole::BrowserViewport, SupervisorRequest::Ping) => {}
             (SocketRole::General, SupervisorRequest::SetTakeoverLease(_)) => {
                 return SupervisorResponse::Error {
                     kind: SupervisorErrorKind::Unauthorized,
                     message: "SetTakeoverLease is reserved for the browser tool socket".to_owned(),
                 };
             }
-            (
-                SocketRole::General,
-                SupervisorRequest::RunCommand(r),
-            ) if r.guest_port == BROWSER_VIEWPORT_VSOCK_PORT
-                || r.guest_port == BROWSER_TOOL_VSOCK_PORT =>
+            (SocketRole::General, SupervisorRequest::RunCommand(r))
+                if r.guest_port == BROWSER_VIEWPORT_VSOCK_PORT
+                    || r.guest_port == BROWSER_TOOL_VSOCK_PORT =>
             {
                 return SupervisorResponse::Error {
                     kind: SupervisorErrorKind::Unauthorized,
-                    message: "browser ports 53 and 54 are reserved for their dedicated role sockets"
-                        .to_owned(),
+                    message:
+                        "browser ports 53 and 54 are reserved for their dedicated role sockets"
+                            .to_owned(),
                 };
             }
-            (
-                SocketRole::General,
-                SupervisorRequest::WriteFile(r),
-            ) if r.guest_port == BROWSER_VIEWPORT_VSOCK_PORT
-                || r.guest_port == BROWSER_TOOL_VSOCK_PORT =>
+            (SocketRole::General, SupervisorRequest::WriteFile(r))
+                if r.guest_port == BROWSER_VIEWPORT_VSOCK_PORT
+                    || r.guest_port == BROWSER_TOOL_VSOCK_PORT =>
             {
                 return SupervisorResponse::Error {
                     kind: SupervisorErrorKind::Unauthorized,
-                    message: "browser ports 53 and 54 are reserved for their dedicated role sockets"
-                        .to_owned(),
+                    message:
+                        "browser ports 53 and 54 are reserved for their dedicated role sockets"
+                            .to_owned(),
                 };
             }
-            (
-                SocketRole::General,
-                SupervisorRequest::ReadFile(r),
-            ) if r.guest_port == BROWSER_VIEWPORT_VSOCK_PORT
-                || r.guest_port == BROWSER_TOOL_VSOCK_PORT =>
+            (SocketRole::General, SupervisorRequest::ReadFile(r))
+                if r.guest_port == BROWSER_VIEWPORT_VSOCK_PORT
+                    || r.guest_port == BROWSER_TOOL_VSOCK_PORT =>
             {
                 return SupervisorResponse::Error {
                     kind: SupervisorErrorKind::Unauthorized,
-                    message: "browser ports 53 and 54 are reserved for their dedicated role sockets"
-                        .to_owned(),
+                    message:
+                        "browser ports 53 and 54 are reserved for their dedicated role sockets"
+                            .to_owned(),
                 };
             }
-            (SocketRole::General, _) => {}
+            (
+                SocketRole::BrowserTool,
+                SupervisorRequest::Ping | SupervisorRequest::SetTakeoverLease(_),
+            )
+            | (SocketRole::BrowserViewport, SupervisorRequest::Ping)
+            | (SocketRole::General, _) => {}
             (SocketRole::BrowserTool, _) => {
                 return SupervisorResponse::Error {
                     kind: SupervisorErrorKind::Unauthorized,

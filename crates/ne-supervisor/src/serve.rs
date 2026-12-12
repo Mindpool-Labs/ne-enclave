@@ -447,23 +447,24 @@ pub async fn serve(cfg: SupervisorConfig) -> Result<()> {
         .await
         .context("binding supervisor IPC socket")?;
 
-    let browser_tool_task: Option<tokio::task::JoinHandle<()>> =
-        if let (Some(sock), Some(role_auth)) =
-            (cfg.browser_tool_socket.as_ref(), browser_tool_auth)
-        {
-            let tool_server =
-                IpcServer::bind_with_role(sock, role_auth, SocketRole::BrowserTool)
-                    .await
-                    .context("binding browser tool IPC socket")?;
-            let disp = Arc::clone(&dispatcher);
-            Some(tokio::spawn(async move {
-                if let Err(e) = tool_server.serve(disp).await {
-                    tracing::error!(error = %e, "browser tool IPC server terminated");
-                }
-            }))
-        } else {
-            None
-        };
+    let browser_tool_task: Option<tokio::task::JoinHandle<()>> = if let (
+        Some(sock),
+        Some(role_auth),
+    ) =
+        (cfg.browser_tool_socket.as_ref(), browser_tool_auth)
+    {
+        let tool_server = IpcServer::bind_with_role(sock, role_auth, SocketRole::BrowserTool)
+            .await
+            .context("binding browser tool IPC socket")?;
+        let disp = Arc::clone(&dispatcher);
+        Some(tokio::spawn(async move {
+            if let Err(e) = tool_server.serve(disp).await {
+                tracing::error!(error = %e, "browser tool IPC server terminated");
+            }
+        }))
+    } else {
+        None
+    };
 
     let browser_viewport_task: Option<tokio::task::JoinHandle<()>> =
         if let (Some(sock), Some(role_auth)) =

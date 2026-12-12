@@ -169,9 +169,7 @@ impl ValueConstraint {
                 {
                     return false;
                 }
-                value
-                    .parse::<i64>()
-                    .is_ok_and(|n| n >= *min && n <= *max)
+                value.parse::<i64>().is_ok_and(|n| n >= *min && n <= *max)
             }
             Self::Uuid => is_canonical_uuid(value),
             Self::IsoDate => is_canonical_iso_date(value),
@@ -681,9 +679,7 @@ impl BrowserToolRequest {
                     || file_name.contains('\\')
                     || file_name.contains('\0')
                 {
-                    return Err(BrowserToolError::InvalidRequest(
-                        "invalid upload file_name",
-                    ));
+                    return Err(BrowserToolError::InvalidRequest("invalid upload file_name"));
                 }
                 if content_type.is_empty() || content_type.len() > 128 {
                     return Err(BrowserToolError::InvalidRequest(
@@ -906,9 +902,7 @@ fn validate_intent_tokens(intent_id: &str, intent_secret: &str) -> Result<(), Br
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
     {
-        return Err(BrowserToolError::InvalidRequest(
-            "invalid intent_id format",
-        ));
+        return Err(BrowserToolError::InvalidRequest("invalid intent_id format"));
     }
     if intent_secret.len() < MIN_INTENT_SECRET_BYTES
         || intent_secret.len() > MAX_INTENT_TOKEN_BYTES
@@ -1061,10 +1055,10 @@ mod tests {
             "/tickets?a=1",
             "/tickets#frag",
             "/items/a%2fb",
-            "/items/a%61",  // unreserved 'a' percent-encoded
-            "/items/a%2a",  // lowercase hex
-            "/items/a%2",   // truncated
-            "/items/a b",   // raw space
+            "/items/a%61", // unreserved 'a' percent-encoded
+            "/items/a%2a", // lowercase hex
+            "/items/a%2",  // truncated
+            "/items/a b",  // raw space
         ] {
             assert!(
                 normalize_canonical_path(bad).is_err(),
@@ -1082,7 +1076,10 @@ mod tests {
                 values: vec!["open".to_owned(), "pending".to_owned()],
             },
         );
-        query_params.insert("page".to_owned(), ValueConstraint::BoundedInt { min: 1, max: 100 });
+        query_params.insert(
+            "page".to_owned(),
+            ValueConstraint::BoundedInt { min: 1, max: 100 },
+        );
         query_params.insert("ticket_id".to_owned(), ValueConstraint::Uuid);
         query_params.insert("since".to_owned(), ValueConstraint::IsoDate);
 
@@ -1104,15 +1101,27 @@ mod tests {
         );
 
         // Undeclared key fails closed.
-        assert!(schema.validate_query_string("status=open&exfil=secret").is_err());
+        assert!(
+            schema
+                .validate_query_string("status=open&exfil=secret")
+                .is_err()
+        );
         // Permitted key with forbidden value fails closed.
         assert!(schema.validate_query_string("status=secret-leak").is_err());
         assert!(schema.validate_query_string("page=101").is_err());
         assert!(schema.validate_query_string("page=01").is_err());
-        assert!(schema.validate_query_string("ticket_id=not-a-uuid").is_err());
+        assert!(
+            schema
+                .validate_query_string("ticket_id=not-a-uuid")
+                .is_err()
+        );
         assert!(schema.validate_query_string("since=2026-02-30").is_err());
         // Duplicate key fails closed.
-        assert!(schema.validate_query_string("status=open&status=pending").is_err());
+        assert!(
+            schema
+                .validate_query_string("status=open&status=pending")
+                .is_err()
+        );
     }
 
     #[test]
@@ -1125,8 +1134,8 @@ mod tests {
             method: "POST".to_owned(),
             canonical_origin: "https://tickets.example.gov".to_owned(),
             exact_canonical_path: "/api/v1/tickets/close".to_owned(),
-            canonical_query_sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-                .to_owned(),
+            canonical_query_sha256:
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".to_owned(),
             content_type: "application/json".to_owned(),
             allowlisted_headers_sha256: "11".repeat(32),
             selected_credential_id: Some("portal-oidc".to_owned()),
@@ -1167,7 +1176,8 @@ mod tests {
         submit.validate().expect("valid submit");
 
         // Unknown fields (such as a disallowed cred_ref) must fail deserialization.
-        let bad_fill = r#"{"tool":"browser_fill","ref_id":"in-1","value":"abc","cred_ref":"vault:pw"}"#;
+        let bad_fill =
+            r#"{"tool":"browser_fill","ref_id":"in-1","value":"abc","cred_ref":"vault:pw"}"#;
         assert!(serde_json::from_str::<BrowserToolRequest>(bad_fill).is_err());
     }
 }
