@@ -1,2 +1,10 @@
 # Cargo.lock crate checksum in the initial import, matched by generic-api-key. Not a credential.
 7e7639bb99d5bc10310f9fe765d6d466987bbaf7:Cargo.lock:generic-api-key:1714
+
+# Synthetic Wave E1 unit-test and golden-vector fixtures (not real credentials).
+274106799d61fb0939216bbd5517c63feb30a86b:crates/ne-privacy-router/tests/browser_ctrl_e2e.rs:generic-api-key:148
+a31bc47badf8b6ff1e0fa7572c0e4db192d95754:crates/ne-browser-guest/src/cdp.rs:generic-api-key:217
+274106799d61fb0939216bbd5517c63feb30a86b:crates/ne-protocol/tests/browser_golden_vectors.rs:generic-api-key:85
+274106799d61fb0939216bbd5517c63feb30a86b:crates/ne-protocol/tests/browser_golden_vectors.rs:generic-api-key:89
+a31bc47badf8b6ff1e0fa7572c0e4db192d95754:crates/ne-privacy-router/src/browser_gate.rs:generic-api-key:1461
+a31bc47badf8b6ff1e0fa7572c0e4db192d95754:crates/ne-protocol/src/browser_tool.rs:generic-api-key:1158

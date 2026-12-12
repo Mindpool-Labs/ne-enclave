@@ -15,6 +15,12 @@ workspace = true
 name = "ne_ingress"
 path = "src/lib.rs"
 
+[features]
+# Opt-in post-quantum TLS: links the aws-lc-rs provider for the hybrid
+# X25519MLKEM768 key exchange. The default build keeps the ring provider,
+# which supports the static musl release target.
+pqc-tls = ["rustls/aws_lc_rs", "tokio-rustls/aws_lc_rs"]
+
 [dependencies]
 tokio = { workspace = true }
 hyper = { version = "1.6", features = ["server", "client", "http1"] }

@@ -613,14 +613,13 @@ impl SnpReportSource for IoctlSnpReportSource {
             }
         })?;
 
-        // The firmware report occupies the leading REPORT_SIZE bytes of the
-        // 4000-byte response buffer. Parse CHIP_ID + REPORTED_TCB out of it;
-        // a short/garbled response is a ReportFetch (the firmware owes us a
-        // well-formed report).
-        let report = resp
-            .data
-            .get(..crate::snp_report::REPORT_SIZE)
-            .ok_or(AttestationError::ReportFetch)?;
+        // Per AMD SEV-SNP ABI (`MSG_REPORT_RSP`), `resp.data` begins with a
+        // 32-byte firmware response header:
+        //   [0..4]  status: u32 LE (0 = success)
+        //   [4..8]  report_size: u32 LE (>= REPORT_SIZE, typically 1184)
+        //   [8..32] reserved: [u8; 24]
+        // followed immediately at offset 32 by the 1184-byte ATTESTATION_REPORT.
+        let report = extract_ioctl_msg_report(&resp.data)?;
         let parsed = crate::snp_report::parse(report).ok_or(AttestationError::ReportFetch)?;
         let report_vec = report.to_vec();
 
@@ -630,6 +629,37 @@ impl SnpReportSource for IoctlSnpReportSource {
             tcb: parsed.reported_tcb,
         })
     }
+}
+
+/// Extract the 1184-byte AMD SEV-SNP `ATTESTATION_REPORT` from a raw
+/// `SNP_GET_REPORT` ioctl `MSG_REPORT_RSP` payload buffer.
+///
+/// Enforces `status == 0`, `report_size >= REPORT_SIZE`, and bounds-checks the
+/// 32-byte header + report slice fail-closed.
+pub fn extract_ioctl_msg_report(rsp_data: &[u8]) -> Result<&[u8], AttestationError> {
+    const MSG_REPORT_RSP_HEADER_LEN: usize = 32;
+    let status_bytes: [u8; 4] = rsp_data
+        .get(0..4)
+        .and_then(|s| s.try_into().ok())
+        .ok_or(AttestationError::ReportFetch)?;
+    let size_bytes: [u8; 4] = rsp_data
+        .get(4..8)
+        .and_then(|s| s.try_into().ok())
+        .ok_or(AttestationError::ReportFetch)?;
+    let status = u32::from_le_bytes(status_bytes);
+    let report_size = u32::from_le_bytes(size_bytes) as usize;
+    if status != 0 || report_size < crate::snp_report::REPORT_SIZE {
+        return Err(AttestationError::ReportFetch);
+    }
+    let end = MSG_REPORT_RSP_HEADER_LEN
+        .checked_add(crate::snp_report::REPORT_SIZE)
+        .ok_or(AttestationError::ReportFetch)?;
+    if rsp_data.len() < MSG_REPORT_RSP_HEADER_LEN.saturating_add(report_size) {
+        return Err(AttestationError::ReportFetch);
+    }
+    rsp_data
+        .get(MSG_REPORT_RSP_HEADER_LEN..end)
+        .ok_or(AttestationError::ReportFetch)
 }
 
 // ===========================================================================
@@ -1320,5 +1350,27 @@ mod tests {
         let s = format!("{err}");
         assert!(s.contains("tpm2"), "error must name the program: {s}");
         assert!(s.contains("nv undefined"), "error must carry stderr: {s}");
+    }
+
+    #[test]
+    fn extract_ioctl_msg_report_skips_32_byte_firmware_header_and_fails_closed() {
+        let mut rsp = vec![0u8; 4000];
+        // status = 0 (LE) at 0..4, report_size = 1184 (LE) at 4..8
+        rsp[4..8].copy_from_slice(&u32::try_from(REPORT_SIZE).expect("u32").to_le_bytes());
+        // Stamp version = 2 at start of actual report (offset 32)
+        rsp[32..36].copy_from_slice(&2u32.to_le_bytes());
+        let extracted = extract_ioctl_msg_report(&rsp).expect("valid MSG_REPORT_RSP");
+        assert_eq!(extracted.len(), REPORT_SIZE);
+        assert_eq!(&extracted[0..4], &2u32.to_le_bytes());
+
+        // Non-zero firmware status fails closed.
+        let mut bad_status = rsp.clone();
+        bad_status[0..4].copy_from_slice(&0x16u32.to_le_bytes());
+        assert!(extract_ioctl_msg_report(&bad_status).is_err());
+
+        // Truncated report_size fails closed.
+        let mut short_size = rsp;
+        short_size[4..8].copy_from_slice(&100u32.to_le_bytes());
+        assert!(extract_ioctl_msg_report(&short_size).is_err());
     }
 }

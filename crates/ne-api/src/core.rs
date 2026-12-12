@@ -517,6 +517,7 @@ impl RuntimeCore {
             .open_vsock_channel(ne_protocol::supervisor::OpenVsockChannelRequest {
                 workspace_id,
                 guest_port,
+                lease_token: None,
             })
             .await
             .map_err(|e| match e {

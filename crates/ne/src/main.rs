@@ -116,6 +116,10 @@ async fn main() -> Result<()> {
                 ingress_max_connections: a.ingress_max_connections,
                 ingress_tls_cert: a.ingress_tls_cert,
                 ingress_tls_key: a.ingress_tls_key,
+                browser_tool_socket: a.browser_tool_socket,
+                browser_tool_peer_uid: a.browser_tool_peer_uid,
+                browser_viewport_socket: a.browser_viewport_socket,
+                browser_viewport_peer_uid: a.browser_viewport_peer_uid,
             })
             .await
         }

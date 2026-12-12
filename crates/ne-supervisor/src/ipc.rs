@@ -47,20 +47,43 @@ pub enum PeerAuth {
     DevDisabled,
 }
 
-/// A bound unix-socket server. Construct with [`IpcServer::bind`] then
-/// drive with [`IpcServer::serve`].
+/// Role-based authorization boundary for a bound supervisor IPC socket.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SocketRole {
+    /// General supervisor control socket (`ne-api`).
+    General,
+    /// Browser tool control socket (`/run/ne-supervisor/tool.sock`, `ne-runtime` UID only):
+    /// permits `OpenVsockChannel` to port `54` ONLY plus `SetTakeoverLease` and `Ping`.
+    BrowserTool,
+    /// Browser viewport relay socket (`/run/ne-supervisor/viewport.sock`, `ne-relay` UID only):
+    /// permits `OpenVsockChannel` to port `53` ONLY (with a verified lease token) and `Ping`.
+    BrowserViewport,
+}
+
+/// A bound unix-socket server. Construct with [`IpcServer::bind`] or
+/// [`IpcServer::bind_with_role`] then drive with [`IpcServer::serve`].
 #[derive(Debug)]
 pub struct IpcServer {
     listener: UnixListener,
     auth: PeerAuth,
+    role: SocketRole,
     path: PathBuf,
 }
 
 impl IpcServer {
-    /// Bind the socket at `path`. Any pre-existing file at `path` is
+    /// Bind a general-role supervisor socket at `path`.
+    pub async fn bind(path: impl AsRef<Path>, auth: PeerAuth) -> io::Result<Self> {
+        Self::bind_with_role(path, auth, SocketRole::General).await
+    }
+
+    /// Bind a role-separated supervisor socket at `path`. Any pre-existing file at `path` is
     /// removed first; a later revision hardens this against TOCTOU. ENOENT on
     /// removal is expected (and ignored).
-    pub async fn bind(path: impl AsRef<Path>, auth: PeerAuth) -> io::Result<Self> {
+    pub async fn bind_with_role(
+        path: impl AsRef<Path>,
+        auth: PeerAuth,
+        role: SocketRole,
+    ) -> io::Result<Self> {
         let path = path.as_ref().to_path_buf();
         match tokio::fs::remove_file(&path).await {
             Ok(()) => debug!(socket = %path.display(), "removed stale socket"),
@@ -95,10 +118,11 @@ impl IpcServer {
             0o660
         };
         tokio::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).await?;
-        info!(socket = %path.display(), ?auth, mode = format!("{mode:o}"), "supervisor IPC server bound");
+        info!(socket = %path.display(), ?auth, ?role, mode = format!("{mode:o}"), "supervisor IPC server bound");
         Ok(Self {
             listener,
             auth,
+            role,
             path,
         })
     }
@@ -109,6 +133,12 @@ impl IpcServer {
         &self.path
     }
 
+    /// The role enforced on this socket.
+    #[must_use]
+    pub fn role(&self) -> SocketRole {
+        self.role
+    }
+
     /// Accept connections forever. Each connection runs on its own
     /// tokio task. Returns only on a fatal `accept(2)` error.
     pub async fn serve(self, dispatcher: Arc<Dispatcher>) -> io::Result<()> {
@@ -116,8 +146,9 @@ impl IpcServer {
             let (stream, _) = self.listener.accept().await?;
             let dispatcher = Arc::clone(&dispatcher);
             let auth = self.auth;
+            let role = self.role;
             tokio::spawn(async move {
-                if let Err(e) = Box::pin(handle_connection(stream, auth, dispatcher)).await {
+                if let Err(e) = Box::pin(handle_connection(stream, auth, role, dispatcher)).await {
                     if matches!(e.kind(), ErrorKind::UnexpectedEof | ErrorKind::BrokenPipe) {
                         debug!(error = %e, "supervisor IPC peer disconnected");
                     } else {
@@ -132,6 +163,7 @@ impl IpcServer {
 async fn handle_connection(
     stream: UnixStream,
     auth: PeerAuth,
+    role: SocketRole,
     dispatcher: Arc<Dispatcher>,
 ) -> io::Result<()> {
     let cred = stream.peer_cred()?;
@@ -171,11 +203,12 @@ async fn handle_connection(
             // replies with NDJSON stream lines until it ends, then the
             // connection closes.
             Ok(req) if req.is_streaming() => {
-                Box::pin(dispatcher.dispatch_stream(req, &mut reader, &mut wr)).await?;
+                Box::pin(dispatcher.dispatch_stream_with_role(role, req, &mut reader, &mut wr))
+                    .await?;
                 let _ = wr.shutdown().await;
                 break;
             }
-            Ok(req) => Box::pin(dispatcher.dispatch(req)).await,
+            Ok(req) => Box::pin(dispatcher.dispatch_with_role(role, req)).await,
             Err(e) => SupervisorResponse::Error {
                 kind: SupervisorErrorKind::InvalidRequest,
                 message: e.to_string(),
