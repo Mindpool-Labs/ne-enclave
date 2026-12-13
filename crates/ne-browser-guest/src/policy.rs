@@ -3,7 +3,7 @@
 
 //! Offline fail-closed guest browser policies:
 //! - Hard-blocked local/dangerous schemes (`file://`, `chrome://`, `chrome-extension://`,
-//!   `devtools://`, `javascript:`, `data:`, `view-source:`, cross-origin `blob:`) and
+//!   `devtools://`, `javascript:`, `data:`, `view-source:`, `blob:`, `ws:`, `wss:`) and
 //!   strict `https://` origin + canonical path validation enforced even with network disconnected.
 //! - Password / OTP input field rejection for `browser_fill`.
 //! - Bounded (`<= 64 KiB`) accessibility tree sanitizer stripping `<script>`, `<style>`,
@@ -24,6 +24,9 @@ pub enum GuestBrowserPolicyError {
     /// Navigation URL used a blocked scheme, non-canonical origin, or non-canonical path.
     #[error("navigation URL denied fail-closed: {0}")]
     BlockedUrl(&'static str),
+    /// The workspace did not explicitly allow this origin.
+    #[error("origin not in workspace allowlist")]
+    OriginNotAllowed,
     /// `browser_fill` attempted to write into a password or OTP field.
     #[error("browser_fill refused on password or OTP field")]
     PasswordFieldRefused,
@@ -44,6 +47,8 @@ const BLOCKED_SCHEMES: &[&str] = &[
     "blob:",
     "about:",
     "http:",
+    "ws:",
+    "wss:",
 ];
 
 /// Validate a top-level navigation URL strictly offline before handing it to Chromium.
@@ -52,22 +57,29 @@ const BLOCKED_SCHEMES: &[&str] = &[
 /// - `https://` scheme only (all local/dangerous schemes rejected immediately).
 /// - Valid canonical non-local `https://` origin (per `is_valid_https_origin`, rejecting
 ///   IP literals, `.localhost`, `.local`, `.internal`, `metadata.google.internal`, `:443`).
+/// - Explicit membership in the workspace origin allowlist.
 /// - Canonical path (per `normalize_canonical_path`).
 ///
 /// # Errors
-/// Returns [`GuestBrowserPolicyError::BlockedUrl`] on any violation.
+/// Returns [`GuestBrowserPolicyError::OriginNotAllowed`] for unlisted origins
+/// and [`GuestBrowserPolicyError::BlockedUrl`] for unsafe URLs.
 pub fn validate_offline_navigation_url(
     raw_url: &str,
     allowed_origins: &[String],
 ) -> Result<(String, String), GuestBrowserPolicyError> {
-    let trimmed = raw_url.trim();
-    let lower = trimmed.to_ascii_lowercase();
+    if raw_url
+        .chars()
+        .any(|c| c.is_control() || c.is_whitespace() || c == '\\')
+    {
+        return Err(GuestBrowserPolicyError::BlockedUrl("invalid URL character"));
+    }
+    let lower = raw_url.to_ascii_lowercase();
     for scheme in BLOCKED_SCHEMES {
         if lower.starts_with(scheme) {
             return Err(GuestBrowserPolicyError::BlockedUrl("blocked URL scheme"));
         }
     }
-    let Some(rest) = trimmed.strip_prefix("https://") else {
+    let Some(rest) = raw_url.strip_prefix("https://") else {
         return Err(GuestBrowserPolicyError::BlockedUrl(
             "only https:// navigation is permitted",
         ));
@@ -81,10 +93,8 @@ pub fn validate_offline_navigation_url(
             "origin failed canonical non-local https:// validation",
         ));
     }
-    if !allowed_origins.is_empty() && !allowed_origins.iter().any(|o| o == &canonical_origin) {
-        return Err(GuestBrowserPolicyError::BlockedUrl(
-            "origin not in workspace allowlist",
-        ));
+    if !allowed_origins.contains(&canonical_origin) {
+        return Err(GuestBrowserPolicyError::OriginNotAllowed);
     }
     let path_only = path_and_query.split(['?', '#']).next().unwrap_or("/");
     let canonical_path = normalize_canonical_path(path_only)
@@ -211,6 +221,14 @@ pub fn sanitize_accessibility_snapshot(nodes: &[RawAccessibilityNode]) -> Untrus
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn empty_allowlist_denies_public_origin() {
+        assert_eq!(
+            validate_offline_navigation_url("https://example.com/", &[]),
+            Err(GuestBrowserPolicyError::OriginNotAllowed)
+        );
+    }
 
     #[test]
     fn offline_url_policy_blocks_local_schemes_and_metadata() {

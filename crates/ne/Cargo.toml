@@ -26,6 +26,7 @@ path = "src/lib.rs"
 
 [features]
 default = []
+pqc-tls = ["ne-api/pqc-tls", "ne-privacy-router/pqc-tls", "ne-supervisor/pqc-tls"]
 confidential-cvm = ["ne-supervisor/confidential-cvm"]
 
 [dependencies]

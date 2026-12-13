@@ -1,0 +1,30 @@
+# SPDX-License-Identifier: Apache-2.0
+[workspace]
+
+[package]
+name = "privacy-fixture"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "privacy-host"
+path = "@FIXTURE@/host.rs"
+
+[[bin]]
+name = "privacy-client"
+path = "@FIXTURE@/client.rs"
+
+[dependencies]
+ne-privacy-router = { path = "@ROUTER@" }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio = { version = "1", features = ["full"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
+serde_json = "1"
+
+# Keep the guest executable small enough for a single vsock file transfer.
+[profile.dev]
+strip = "symbols"

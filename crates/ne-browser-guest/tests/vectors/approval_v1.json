@@ -1,0 +1,33 @@
+{
+  "seed_byte": 1,
+  "object": {
+    "schema": "oags.browser.approval.v1",
+    "approval_id": "a1",
+    "nonce": "jti-1",
+    "session_nonce": "01010101010101010101010101010101",
+    "issuer_kid": "issuer-1",
+    "audience_sha256": "sha-256:6a3803d5f059902a1c6dafbc9ba4729212f7caac08634cc3ae76b27529f03827",
+    "grant_sha256": "sha-256:186b68ff1ca8137cbf1a13e029f0e27ae41afcef25c8be17f1cc252504bce8a4",
+    "pause_handle": "pause-1",
+    "action_digest": "sha-256:547e554972fb95ebe78e3c333a925eff9127fc0516b7c4908c66a0606fe54a17",
+    "approved_at_unix": 1010,
+    "expires_at_unix": 1070,
+    "signature_b64": "n/AesQ7VNKqI7t97vt03K2FHi95cAzLl+Zp+/KHHGKtkMRE4Qps41UbjeiOPStbKeeupSm0nsEShz6ZYvvn/Bg=="
+  },
+  "preimage_b64": "b2Fncy5icm93c2VyLmFwcHJvdmFsLnYxAHsiYWN0aW9uX2RpZ2VzdCI6InNoYS0yNTY6NTQ3ZTU1NDk3MmZiOTVlYmU3OGUzYzMzM2E5MjVlZmY5MTI3ZmMwNTE2YjdjNDkwOGM2NmEwNjA2ZmU1NGExNyIsImFwcHJvdmFsX2lkIjoiYTEiLCJhcHByb3ZlZF9hdF91bml4IjoxMDEwLCJhdWRpZW5jZV9zaGEyNTYiOiJzaGEtMjU2OjZhMzgwM2Q1ZjA1OTkwMmExYzZkYWZiYzliYTQ3MjkyMTJmN2NhYWMwODYzNGNjM2FlNzZiMjc1MjlmMDM4MjciLCJleHBpcmVzX2F0X3VuaXgiOjEwNzAsImdyYW50X3NoYTI1NiI6InNoYS0yNTY6MTg2YjY4ZmYxY2E4MTM3Y2JmMWExM2UwMjlmMGUyN2FlNDFhZmNlZjI1YzhiZTE3ZjFjYzI1MjUwNGJjZThhNCIsImlzc3Vlcl9raWQiOiJpc3N1ZXItMSIsIm5vbmNlIjoianRpLTEiLCJwYXVzZV9oYW5kbGUiOiJwYXVzZS0xIiwic2NoZW1hIjoib2Fncy5icm93c2VyLmFwcHJvdmFsLnYxIiwic2Vzc2lvbl9ub25jZSI6IjAxMDEwMTAxMDEwMTAxMDEwMTAxMDEwMTAxMDEwMTAxIn0=",
+  "canonical_b64": "eyJhY3Rpb25fZGlnZXN0Ijoic2hhLTI1Njo1NDdlNTU0OTcyZmI5NWViZTc4ZTNjMzMzYTkyNWVmZjkxMjdmYzA1MTZiN2M0OTA4YzY2YTA2MDZmZTU0YTE3IiwiYXBwcm92YWxfaWQiOiJhMSIsImFwcHJvdmVkX2F0X3VuaXgiOjEwMTAsImF1ZGllbmNlX3NoYTI1NiI6InNoYS0yNTY6NmEzODAzZDVmMDU5OTAyYTFjNmRhZmJjOWJhNDcyOTIxMmY3Y2FhYzA4NjM0Y2MzYWU3NmIyNzUyOWYwMzgyNyIsImV4cGlyZXNfYXRfdW5peCI6MTA3MCwiZ3JhbnRfc2hhMjU2Ijoic2hhLTI1NjoxODZiNjhmZjFjYTgxMzdjYmYxYTEzZTAyOWYwZTI3YWU0MWFmY2VmMjVjOGJlMTdmMWNjMjUyNTA0YmNlOGE0IiwiaXNzdWVyX2tpZCI6Imlzc3Vlci0xIiwibm9uY2UiOiJqdGktMSIsInBhdXNlX2hhbmRsZSI6InBhdXNlLTEiLCJzY2hlbWEiOiJvYWdzLmJyb3dzZXIuYXBwcm92YWwudjEiLCJzZXNzaW9uX25vbmNlIjoiMDEwMTAxMDEwMTAxMDEwMTAxMDEwMTAxMDEwMTAxMDEiLCJzaWduYXR1cmVfYjY0Ijoibi9BZXNRN1ZOS3FJN3Q5N3Z0MDNLMkZIaTk1Y0F6TGwrWnArL0tISEdLdGtNUkU0UXBzNDFVYmplaU9QU3RiS2VldXBTbTBuc0VTaHo2Wll2dm4vQmc9PSJ9",
+  "digest": "sha-256:c82a775ad18c9e0f054bdabfce1049ade5a023f392d52f6e9e3779401cd84933",
+  "action": {
+    "method": "POST",
+    "url": "https://example.org/save?q=1",
+    "semantic_headers": {
+      "content_type": "application/json",
+      "x_http_method_override": null,
+      "x_method_override": null,
+      "has_authorization_header": true
+    },
+    "body_sha256": "sha-256:44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+    "initiating_origin": "https://example.org",
+    "tool_call_id": "call-1"
+  }
+}

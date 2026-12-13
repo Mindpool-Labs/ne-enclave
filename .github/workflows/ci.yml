@@ -79,6 +79,8 @@ jobs:
         run: cargo test -p ne-supervisor --test timeout_propagation
       - name: nee install fakeroot + all-targets
         run: cargo test -p ne-enclave --all-targets
+      - name: privacy-router loopback e2e
+        run: cargo test -p ne-e2e --test privacy_router_kvm
       # Benchmark harness: numbers are NOT CI-gated (perf is environment-
       # sensitive). This only asserts the harness compiles and its pure-logic
       # unit tests pass.

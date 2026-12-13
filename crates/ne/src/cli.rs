@@ -11,8 +11,10 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
+use clap::builder::TypedValueParser as _;
 use clap::{ArgAction, Parser, Subcommand};
 
+use ne_api::tls::{PqTlsPolicy, TlsConfig};
 use ne_privacy_router::proxy::DEFAULT_MAX_BODY_BYTES;
 
 const DEFAULT_IMAGE_STORE: &str = "/var/lib/ne-enclave/images";
@@ -60,6 +62,32 @@ pub enum Command {
     Workspace(WorkspaceArgs),
 }
 
+impl ServeApiArgs {
+    pub fn tls_config(&self) -> anyhow::Result<Option<TlsConfig>> {
+        if self.pq_tls_policy == PqTlsPolicy::RequirePq {
+            #[cfg(not(feature = "pqc-tls"))]
+            return Err(ne_api::tls::PqUnavailable.into());
+            #[cfg(feature = "pqc-tls")]
+            anyhow::ensure!(
+                self.tls_cert.is_some() && self.tls_key.is_some(),
+                "--pq-tls-policy require-pq requires --tls-cert and --tls-key"
+            );
+        }
+        match (&self.tls_cert, &self.tls_key) {
+            (Some(cert), Some(key)) => Ok(Some(
+                TlsConfig::from_pem_files(cert, key)?.with_pq_policy(self.pq_tls_policy),
+            )),
+            (None, None) => Ok(None),
+            (Some(_), None) => {
+                anyhow::bail!("--tls-cert was given without --tls-key (both are required)")
+            }
+            (None, Some(_)) => {
+                anyhow::bail!("--tls-key was given without --tls-cert (both are required)")
+            }
+        }
+    }
+}
+
 #[derive(Debug, Parser)]
 pub struct ServeApiArgs {
     /// TCP bind address for the gRPC server. SDK clients connect here.
@@ -95,6 +123,15 @@ pub struct ServeApiArgs {
     /// Path to the server TLS private key (PEM). Required with --tls-cert.
     #[arg(long, env = "NE_TLS_KEY")]
     pub tls_key: Option<PathBuf>,
+
+    /// Key exchange for the ne-api listener. require-pq needs a pqc-tls build and TLS credentials.
+    /// Ingress and the privacy router keep prefer-pq for upstream compatibility.
+    #[arg(long, env = "NE_PQ_TLS_POLICY", default_value = "prefer-pq", value_parser = clap::builder::PossibleValuesParser::new(["prefer-pq", "require-pq"])
+        .map(|value| match value.as_str() {
+            "prefer-pq" => PqTlsPolicy::PreferPq,
+            _ => PqTlsPolicy::RequirePq,
+        }))]
+    pub pq_tls_policy: PqTlsPolicy,
 
     /// Optional HTTPS endpoint for fleet polling.
     #[arg(long, env = "NE_CP_FLEET_ENDPOINT")]
@@ -633,6 +670,69 @@ fn parse_execution_profile(value: &str) -> Result<ne_protocol::profile::Executio
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn api_args(extra: &[&str]) -> ServeApiArgs {
+        let cli = Cli::try_parse_from(
+            ["nee", "serve-api"]
+                .into_iter()
+                .chain(extra.iter().copied()),
+        )
+        .expect("parse API arguments");
+        let Command::ServeApi(args) = cli.command else {
+            panic!("expected serve-api");
+        };
+        args
+    }
+
+    #[test]
+    fn pq_tls_policy_parses_default_and_explicit_values() {
+        use ne_api::tls::PqTlsPolicy::{PreferPq, RequirePq};
+        assert_eq!(api_args(&[]).pq_tls_policy, PreferPq);
+        assert_eq!(
+            api_args(&["--pq-tls-policy", "prefer-pq"]).pq_tls_policy,
+            PreferPq
+        );
+        assert_eq!(
+            api_args(&["--pq-tls-policy", "require-pq"]).pq_tls_policy,
+            RequirePq
+        );
+        assert!(Cli::try_parse_from(["nee", "serve-api", "--pq-tls-policy", "unknown"]).is_err());
+    }
+
+    #[test]
+    fn pq_tls_policy_reaches_api_tls_config() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (cert, key) = ne::tls_cli::generate_cert(dir.path(), &["localhost".into()])?;
+        let mut args = api_args(&["--pq-tls-policy", "require-pq"]);
+        args.tls_cert = Some(cert);
+        args.tls_key = Some(key);
+        if cfg!(feature = "pqc-tls") {
+            assert_eq!(
+                args.tls_config()?.expect("TLS enabled").pq_policy(),
+                PqTlsPolicy::RequirePq
+            );
+        } else {
+            assert!(
+                args.tls_config()
+                    .unwrap_err()
+                    .is::<ne_api::tls::PqUnavailable>()
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn pq_tls_policy_never_allows_plaintext_when_required() {
+        let mut args = api_args(&["--pq-tls-policy", "require-pq"]);
+        args.tls_cert = None;
+        args.tls_key = None;
+        let error = args.tls_config().unwrap_err();
+        if cfg!(feature = "pqc-tls") {
+            assert!(error.to_string().contains("--tls-cert"));
+        } else {
+            assert!(error.is::<ne_api::tls::PqUnavailable>());
+        }
+    }
 
     #[test]
     fn supervisor_image_store_default_is_managed_store() {

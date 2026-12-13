@@ -24,7 +24,7 @@ jobs:
     name: public information boundary
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - name: Check public information boundary
         run: sh scripts/check-public-boundary.sh
 
@@ -33,25 +33,25 @@ jobs:
     runs-on: ubuntu-24.04
     needs: [public-boundary]
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - name: release component contract
         run: sh deploy/test-release-contract.sh
       - name: Check advisory exception ownership and expiry
         run: sh scripts/check-advisory-exceptions.sh deny.toml
       - name: Run cargo-deny
-        uses: EmbarkStudios/cargo-deny-action@v2
-      - uses: dtolnay/rust-toolchain@stable
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: "1.95.0"
           components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: cargo fmt
         run: cargo fmt --all -- --check
       - name: cargo clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: cargo test --workspace --lib (excludes ne-e2e; needs KVM host)
         run: cargo test --workspace --lib
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: '22'
           cache: 'npm'
@@ -76,7 +76,7 @@ jobs:
     outputs:
       version: ${{ steps.ver.outputs.version }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - id: ver
         run: |
           v="${GITHUB_REF_NAME#v}"
@@ -108,28 +108,54 @@ jobs:
             echo "$name -> $val (ok)"
           done
 
+  build-pqc:
+    name: build PQC runtime (glibc)
+    runs-on: ubuntu-24.04
+    needs: [public-boundary, gauntlet, version-check]
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: "1.95.0"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Check the default CLI and hybrid TLS policies
+        run: |
+          cargo test --locked -p ne-enclave --bin nee pq_tls_policy
+          cargo test --locked -p ne-enclave --features pqc-tls --bin nee --test pqc_tls
+          cargo test --locked -p ne-api -p ne-ingress -p ne-privacy-router --features pqc-tls --lib tls::tests
+      # Ingress is a transitive dependency of nee through the supervisor.
+      - name: Build with hybrid key exchange on all three TLS transports
+        run: >-
+          cargo build --locked --release --target x86_64-unknown-linux-gnu
+          -p ne-enclave -p ne-ingress --features pqc-tls,ne-ingress/pqc-tls
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: nee-pqc
+          path: target/x86_64-unknown-linux-gnu/release/nee
+          if-no-files-found: error
+
   candidate:
     name: build and sign immutable candidate
     runs-on: ubuntu-24.04
-    needs: [public-boundary, gauntlet, version-check]
+    needs: [public-boundary, gauntlet, version-check, build-pqc]
     permissions:
       contents: read
       id-token: write
       attestations: write
       artifact-metadata: write
     steps:
-      - uses: actions/checkout@v6
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: "1.95.0"
           targets: x86_64-unknown-linux-musl
-      - uses: Swatinem/rust-cache@v2
-      - uses: actions/setup-node@v6
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: '22'
           cache: 'npm'
           cache-dependency-path: sdk/typescript/package-lock.json
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: '3.12'
       - name: Install build tooling
@@ -143,6 +169,12 @@ jobs:
           --target x86_64-unknown-linux-musl
           -p ne-enclave
           --features confidential-cvm
+      - name: Build browser guest (glibc)
+        run: cargo build --locked --release --target x86_64-unknown-linux-gnu -p ne-browser-guest
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
+        with:
+          name: nee-pqc
+          path: ${{ runner.temp }}/nee-pqc
       - name: Build pinned OpenShell sandbox (static musl)
         env:
           RUSTFLAGS: ""
@@ -159,6 +191,10 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p staging
+          install -m 0755 "$RUNNER_TEMP/nee-pqc/nee" staging/nee-x86_64-unknown-linux-gnu-pqc
+          tar -C target/x86_64-unknown-linux-gnu/release \
+            -czf "staging/ne-browser-guest-${GITHUB_REF_NAME}-x86_64-unknown-linux-gnu.tar.gz" \
+            ne-browser-guest
           cp target/x86_64-unknown-linux-musl/release/nee \
             staging/nee-x86_64-unknown-linux-musl
           cp "$RUNNER_TEMP/OpenShell/target/x86_64-unknown-linux-musl/release/openshell-sandbox" \
@@ -199,7 +235,10 @@ jobs:
             esac
           done
       - name: Generate SPDX SBOM
-        uses: anchore/sbom-action@v0
+        uses: anchore/sbom-action@e22c389904149dbc22b58101806040fa8d37a610 # v0
+        env:
+          # Include release archives even when no package metadata is detected.
+          SYFT_FILE_METADATA_SELECTION: all
         with:
           path: staging
           format: spdx-json
@@ -207,6 +246,11 @@ jobs:
           artifact-name: ne-enclave.spdx.json
           upload-artifact: false
           upload-release-assets: false
+      - name: Verify browser and PQC files in SPDX inventory
+        run: |
+          for asset in "ne-browser-guest-${GITHUB_REF_NAME}-x86_64-unknown-linux-gnu.tar.gz" nee-x86_64-unknown-linux-gnu-pqc; do
+            jq -e --arg asset "$asset" 'any(.files[]; (.fileName | split("/") | last) == $asset)' staging/ne-enclave.spdx.json
+          done
       - name: Resolve release manifest and checksums
         run: |
           set -euo pipefail
@@ -238,8 +282,10 @@ jobs:
         with:
           subject-checksums: staging/SHA256SUMS
       - name: Stage provenance bundle
+        env:
+          BUNDLE_PATH: ${{ steps.provenance.outputs.bundle-path }}
         run: >-
-          cp '${{ steps.provenance.outputs.bundle-path }}'
+          cp "$BUNDLE_PATH"
           staging/ne-enclave.provenance.sigstore.json
       - name: Install Cosign
         uses: sigstore/cosign-installer@v4.1.2
@@ -278,7 +324,7 @@ jobs:
       - name: Archive exact verified candidate
         run: |
           tar -C staging -cf ne-release-assets.tar .
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: ne-release-assets
           path: ne-release-assets.tar
@@ -292,8 +338,8 @@ jobs:
       actions: read
       contents: read
     steps:
-      - uses: actions/checkout@v6
-      - uses: actions/download-artifact@v5
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
         with:
           name: ne-release-assets
           path: ${{ runner.temp }}/release-artifact
@@ -327,13 +373,13 @@ jobs:
         uses: sigstore/cosign-installer@v4.1.2
       - name: Expose Cosign to the root installer
         run: sudo install -m 0755 "$(command -v cosign)" /usr/local/bin/cosign
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: "1.95.0"
           targets: x86_64-unknown-linux-musl
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Restore Buildroot downloads and compiler cache
-        uses: actions/cache@v5
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: |
             ~/buildroot-dl
@@ -363,6 +409,17 @@ jobs:
             "$GITHUB_WORKSPACE/target/images/standard/images/vmlinux" \
             "$GITHUB_WORKSPACE/target/images/standard/images/rootfs.ext4"
 
+      - name: Verify privacy router enforcement on KVM
+        env:
+          NE_E2E_KERNEL: ${{ github.workspace }}/target/images/standard/images/vmlinux
+          NE_E2E_ROOTFS: ${{ github.workspace }}/target/images/standard/images/rootfs.ext4
+          NE_E2E_FIRECRACKER: /usr/local/bin/firecracker
+          NE_E2E_JAILER: /usr/local/bin/jailer
+          # Only the test process needs root for the Firecracker jailer.
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: >-
+            sudo --preserve-env=NE_E2E_KERNEL,NE_E2E_ROOTFS,NE_E2E_FIRECRACKER,NE_E2E_JAILER
+        run: cargo test --locked -p ne-e2e --test privacy_router_kvm -- --ignored
+
   azure-confidential-artifact-gate:
     name: signed candidate — Azure confidential DCasv5
     runs-on: ubuntu-24.04
@@ -376,8 +433,8 @@ jobs:
       AZURE_CORE_OUTPUT: none
       AZURE_LOCATION: ${{ vars.AZURE_LOCATION }}
     steps:
-      - uses: actions/checkout@v6
-      - uses: actions/download-artifact@v5
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
         with:
           name: ne-release-assets
           path: ${{ runner.temp }}/release-artifact
@@ -385,10 +442,10 @@ jobs:
         run: |
           mkdir staging
           tar -xf "$RUNNER_TEMP/release-artifact/ne-release-assets.tar" -C staging
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: '22'
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: '3.12'
       - name: Install Cosign
@@ -493,6 +550,8 @@ jobs:
           trap cleanup_local EXIT
 
           release_tag="$(printf '%q' "$GITHUB_REF_NAME")"
+          # The local shell quotes the tag for the remote command.
+          # shellcheck disable=SC2029
           ssh "${ssh_opts[@]}" "$host" \
             "sudo env NE_VERSION=${release_tag} /tmp/ne-release/smoke-confidential-azure.sh /tmp/ne-release/staging" \
             >"$log" 2>&1 &
@@ -582,7 +641,7 @@ jobs:
           trap - EXIT
       - name: Upload Azure gate log
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: ne-azure-confidential-gate-log
           path: ${{ runner.temp }}/ne-azure-smoke.log
@@ -611,7 +670,7 @@ jobs:
       actions: read
       contents: write
     steps:
-      - uses: actions/download-artifact@v5
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
         with:
           name: ne-release-assets
           path: ${{ runner.temp }}/release-artifact
@@ -620,7 +679,7 @@ jobs:
           mkdir staging
           tar -xf "$RUNNER_TEMP/release-artifact/ne-release-assets.tar" -C staging
       - name: Publish verified candidate
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           tag_name: ${{ github.ref_name }}
           name: ${{ github.ref_name }}
@@ -636,7 +695,7 @@ jobs:
       actions: read
       contents: read
     steps:
-      - uses: actions/download-artifact@v5
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
         with:
           name: ne-release-assets
           path: ${{ runner.temp }}/release-artifact
@@ -644,7 +703,7 @@ jobs:
         run: |
           mkdir staging
           tar -xf "$RUNNER_TEMP/release-artifact/ne-release-assets.tar" -C staging
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: '22'
           registry-url: https://registry.npmjs.org
@@ -663,7 +722,7 @@ jobs:
       actions: read
       contents: read
     steps:
-      - uses: actions/download-artifact@v5
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
         with:
           name: ne-release-assets
           path: ${{ runner.temp }}/release-artifact
@@ -671,7 +730,7 @@ jobs:
         run: |
           mkdir staging
           tar -xf "$RUNNER_TEMP/release-artifact/ne-release-assets.tar" -C staging
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: '3.12'
       - name: Install upload client
