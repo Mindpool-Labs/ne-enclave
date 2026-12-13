@@ -19,6 +19,8 @@ use cli::{Cli, Command};
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
+    // Tonic clients need a process default when both TLS providers are linked.
+    ne_api::tls::install_crypto_provider();
     // The per-workspace filter/router subcommands write their JSON
     // audit lines to stdout for the supervisor to relay into its
     // signed chain, so their tracing output must go to stderr to keep
@@ -49,19 +51,10 @@ async fn main() -> Result<()> {
     }
     match cli.command {
         Command::ServeApi(a) => {
+            let tls = a.tls_config()?;
             let api_keys = match &a.api_key_file {
                 Some(path) => std::sync::Arc::new(ne_api::auth::ApiKeyStore::load(path)?),
                 None => std::sync::Arc::new(ne_api::auth::ApiKeyStore::default()),
-            };
-            let tls = match (&a.tls_cert, &a.tls_key) {
-                (Some(cert), Some(key)) => Some(ne_api::tls::TlsConfig::from_pem_files(cert, key)?),
-                (None, None) => None,
-                (Some(_), None) => {
-                    anyhow::bail!("--tls-cert was given without --tls-key (both are required)")
-                }
-                (None, Some(_)) => {
-                    anyhow::bail!("--tls-key was given without --tls-cert (both are required)")
-                }
             };
             let fleet = ne_api::fleet_client::FleetClientConfig::from_optional(
                 a.fleet_endpoint,

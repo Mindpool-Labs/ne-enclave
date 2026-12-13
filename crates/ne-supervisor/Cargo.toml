@@ -22,6 +22,7 @@ path = "src/lib.rs"
 # binary as a subprocess (see `src/openshell.rs`).
 [features]
 default = []
+pqc-tls = ["ne-ingress/pqc-tls"]
 confidential-cvm = ["dep:russh", "dep:russh-sftp", "dep:async-trait", "dep:pkcs8", "dep:pkcs1"]
 # Exposes a thin `pub` test-hook around `firecracker::api_put` (otherwise
 # private) so integration tests under `tests/` — which link the crate as an
