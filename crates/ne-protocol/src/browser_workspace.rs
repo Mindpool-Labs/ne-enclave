@@ -14,7 +14,8 @@ use std::collections::HashMap;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use ed25519_dalek::{Signature, VerifyingKey};
+/// Ed25519 types shared by browser session signers and verifiers.
+pub use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -1214,7 +1215,6 @@ impl TakeoverLeaseToken {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ed25519_dalek::{Signer as _, SigningKey};
 
     fn sign_descriptor(
         signing_key: &SigningKey,
