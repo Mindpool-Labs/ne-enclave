@@ -22,6 +22,7 @@
 //! enforcement beyond what jailer applies. Later releases add networking and
 //! attestation.
 
+use crate::image::Drive;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
@@ -205,6 +206,8 @@ pub struct Instance {
     pub kernel_sha256: String,
     /// Canonical managed rootfs content identity.
     pub rootfs_sha256: String,
+    /// Digest of the optional immutable data device.
+    pub data_sha256: Option<String>,
     /// Whether the rootfs was launched read-only. Writable-rootfs instances
     /// cannot be snapshotted because v5 does not capture disk mutations.
     pub rootfs_read_only: bool,
@@ -338,6 +341,16 @@ async fn spawn_jailed_firecracker(
             cfg.jailer_gid,
         )
         .await?;
+
+        if let Some(data) = &mut cfg.verified_images.data {
+            data.stage(
+                &jailer_chroot.join("data.img"),
+                0o400,
+                cfg.jailer_uid,
+                cfg.jailer_gid,
+            )
+            .await?;
+        }
 
         // Host-side path to the vsock UDS. Firecracker (running inside
         // the jailer chroot) creates this file at the `uds_path` we pass
@@ -489,6 +502,15 @@ pub async fn launch(mut cfg: LaunchConfig) -> Result<Instance, LaunchError> {
             api_timeout,
         )
         .await?;
+        if cfg.verified_images.data.is_some() {
+            api_put(
+                &jailed.api_socket_host,
+                "/drives/data",
+                &Drive::data(),
+                api_timeout,
+            )
+            .await?;
+        }
         if cfg.guest_vsock_cid != 0 {
             api_put(
                 &jailed.api_socket_host,
@@ -567,6 +589,11 @@ pub async fn launch(mut cfg: LaunchConfig) -> Result<Instance, LaunchError> {
         kernel_boot_args: cfg.kernel_boot_args,
         kernel_sha256,
         rootfs_sha256,
+        data_sha256: cfg
+            .verified_images
+            .data
+            .as_ref()
+            .map(|d| d.digest().as_str().to_owned()),
         rootfs_read_only: cfg.rootfs_read_only,
     })
 }
@@ -1216,17 +1243,6 @@ struct BootSource {
     boot_args: String,
 }
 
-// Firecracker's API spec names the field `drive_id`; we match it to
-// keep the serialized JSON byte-identical.
-#[allow(clippy::struct_field_names)]
-#[derive(Debug, Serialize)]
-struct Drive {
-    drive_id: String,
-    path_on_host: String,
-    is_root_device: bool,
-    is_read_only: bool,
-}
-
 #[derive(Debug, Serialize)]
 struct Vsock {
     guest_cid: u32,
@@ -1396,6 +1412,7 @@ mod tests {
             kernel_boot_args: String::new(),
             kernel_sha256: "11".repeat(32),
             rootfs_sha256: "22".repeat(32),
+            data_sha256: None,
             rootfs_read_only: true,
         };
 
@@ -1443,6 +1460,7 @@ mod tests {
             kernel_boot_args: String::new(),
             kernel_sha256: "11".repeat(32),
             rootfs_sha256: "22".repeat(32),
+            data_sha256: None,
             rootfs_read_only: true,
         };
 
@@ -1471,6 +1489,7 @@ mod tests {
             kernel_boot_args: String::new(),
             kernel_sha256: "11".repeat(32),
             rootfs_sha256: "22".repeat(32),
+            data_sha256: None,
             rootfs_read_only: true,
         };
 
@@ -1998,6 +2017,7 @@ pub async fn restore(mut cfg: RestoreLaunchConfig) -> Result<Instance, LaunchErr
                 kernel_boot_args: cfg.launch.kernel_boot_args,
                 kernel_sha256,
                 rootfs_sha256,
+                data_sha256: None,
                 rootfs_read_only: cfg.launch.rootfs_read_only,
             })
         }

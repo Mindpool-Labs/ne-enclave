@@ -55,6 +55,8 @@ clap = { workspace = true }
 # Audit chain
 ed25519-dalek = { workspace = true }
 sha2 = { workspace = true }
+tar = { version = "0.4.46", default-features = false }
+rustix = { version = "1", features = ["fs"] }
 base64 = { workspace = true }
 hex = { workspace = true }
 nix = { workspace = true }

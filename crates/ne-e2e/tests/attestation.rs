@@ -119,6 +119,7 @@ async fn attestation_generate_verify_replay() {
             workspace_id: "ws-att".to_string(),
             kernel_sha256,
             rootfs_sha256,
+            data_drive: None,
             rootfs_read_only: true,
             vcpu_count: 1,
             mem_size_mib: 128,

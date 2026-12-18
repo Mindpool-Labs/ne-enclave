@@ -156,6 +156,7 @@ async fn create_workspace_returns_201() {
     let (app, _tmp) = app_with(|req| match req {
         SupervisorRequest::CreateWorkspace(c) => {
             SupervisorResponse::WorkspaceCreated(sup::WorkspaceCreated {
+                data_sha256: None,
                 workspace_id: c.workspace_id,
                 firecracker_pid: 4242,
                 vsock_host_socket: "/x/vsock.sock".into(),

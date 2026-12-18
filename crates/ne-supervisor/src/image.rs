@@ -4,6 +4,9 @@
 
 //! Verified resolution and independent staging of managed VM images.
 
+mod data;
+pub use data::DataImage;
+
 use std::fmt;
 use std::io;
 use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
@@ -47,6 +50,8 @@ pub enum ImageKind {
     Kernel,
     /// A Firecracker root filesystem image.
     Rootfs,
+    /// Immutable secondary block image.
+    Data,
 }
 
 impl fmt::Display for ImageKind {
@@ -54,6 +59,7 @@ impl fmt::Display for ImageKind {
         formatter.write_str(match self {
             Self::Kernel => "kernel",
             Self::Rootfs => "rootfs",
+            Self::Data => "data",
         })
     }
 }
@@ -142,12 +148,48 @@ pub struct VerifiedImageFile {
     file: tokio::fs::File,
 }
 
+#[cfg(any(target_os = "linux", test))]
+// Firecracker's API spec names the field `drive_id`; we match it to
+// keep the serialized JSON byte-identical.
+#[allow(clippy::struct_field_names)]
+#[derive(Debug, serde::Serialize)]
+pub(crate) struct Drive {
+    pub(crate) drive_id: String,
+    pub(crate) path_on_host: String,
+    pub(crate) is_root_device: bool,
+    pub(crate) is_read_only: bool,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl Drive {
+    pub(crate) fn data() -> Self {
+        Self {
+            drive_id: "data".into(),
+            path_on_host: "/data.img".into(),
+            is_root_device: false,
+            is_read_only: true,
+        }
+    }
+}
+
+#[test]
+fn secondary_drive_is_read_only() {
+    assert_eq!(
+        serde_json::to_value(Drive::data()).unwrap(),
+        serde_json::json!({
+            "drive_id": "data", "path_on_host": "/data.img", "is_root_device": false, "is_read_only": true
+        })
+    );
+}
+
 /// A verified kernel and root filesystem pair.
 pub struct VerifiedImagePair {
     /// Verified kernel image.
     kernel: VerifiedImageFile,
     /// Verified root filesystem image.
     rootfs: VerifiedImageFile,
+    #[cfg(target_os = "linux")]
+    pub(crate) data: Option<VerifiedImageFile>,
 }
 
 impl ImageStore {
@@ -164,6 +206,10 @@ impl ImageStore {
     ) -> Result<VerifiedImageFile, ImageError> {
         let digest = ImageDigest::parse(kind, raw_digest)?;
         let requested = digest.as_str().to_owned();
+        if kind == ImageKind::Data {
+            let file = self.open_data(&requested)?;
+            return verify_file(kind, digest, file).await;
+        }
         let root = canonicalize(&self.root, kind, &requested).await?;
         let artifact = managed_path(&root, kind, digest.as_str());
 
@@ -195,32 +241,7 @@ impl ImageStore {
             return Err(rejected(kind, &requested, "not a regular file"));
         }
 
-        let mut file = tokio::fs::File::from_std(std_file);
-        let mut hasher = sha2::Sha256::new();
-        let mut buffer = vec![0_u8; 64 * 1024];
-        loop {
-            let count = file
-                .read(&mut buffer)
-                .await
-                .map_err(|source| operational_error(kind, &requested, source))?;
-            if count == 0 {
-                break;
-            }
-            hasher.update(&buffer[..count]);
-        }
-        let actual = hex::encode(hasher.finalize());
-        if actual != requested {
-            return Err(ImageError::DigestMismatch {
-                kind,
-                digest: requested,
-                actual,
-            });
-        }
-        file.rewind()
-            .await
-            .map_err(|source| operational_error(kind, digest.as_str(), source))?;
-
-        Ok(VerifiedImageFile { kind, digest, file })
+        verify_file(kind, digest, std_file).await
     }
 
     /// Resolves a verified kernel and root filesystem pair.
@@ -230,10 +251,46 @@ impl ImageStore {
         rootfs: &str,
     ) -> Result<VerifiedImagePair, ImageError> {
         Ok(VerifiedImagePair {
+            #[cfg(target_os = "linux")]
+            data: None,
             kernel: self.resolve(ImageKind::Kernel, kernel).await?,
             rootfs: self.resolve(ImageKind::Rootfs, rootfs).await?,
         })
     }
+}
+
+async fn verify_file(
+    kind: ImageKind,
+    digest: ImageDigest,
+    std_file: std::fs::File,
+) -> Result<VerifiedImageFile, ImageError> {
+    let requested = digest.as_str().to_owned();
+    let mut file = tokio::fs::File::from_std(std_file);
+    let mut hasher = sha2::Sha256::new();
+    let mut buffer = vec![0_u8; 64 * 1024];
+    loop {
+        let count = file
+            .read(&mut buffer)
+            .await
+            .map_err(|source| operational_error(kind, &requested, source))?;
+        if count == 0 {
+            break;
+        }
+        hasher.update(&buffer[..count]);
+    }
+    let actual = hex::encode(hasher.finalize());
+    if actual != requested {
+        return Err(ImageError::DigestMismatch {
+            kind,
+            digest: requested,
+            actual,
+        });
+    }
+    file.rewind()
+        .await
+        .map_err(|source| operational_error(kind, digest.as_str(), source))?;
+
+    Ok(VerifiedImageFile { kind, digest, file })
 }
 
 impl VerifiedImageFile {
@@ -268,7 +325,7 @@ impl VerifiedImageFile {
         F: FnOnce(&Path) -> io::Result<()>,
     {
         let mode_is_valid = match self.kind {
-            ImageKind::Kernel => mode == 0o400,
+            ImageKind::Kernel | ImageKind::Data => mode == 0o400,
             ImageKind::Rootfs => matches!(mode, 0o400 | 0o600),
         };
         if !mode_is_valid {
@@ -292,7 +349,22 @@ impl VerifiedImageFile {
             .map_err(|source| self.stage_error(source))?;
 
         let result = async {
-            tokio::io::copy(&mut self.file, &mut staged).await?;
+            let mut hash = sha2::Sha256::new();
+            let mut buffer = vec![0; 64 * 1024];
+            loop {
+                let n = self.file.read(&mut buffer).await?;
+                if n == 0 {
+                    break;
+                }
+                hash.update(&buffer[..n]);
+                staged.write_all(&buffer[..n]).await?;
+            }
+            if hex::encode(hash.finalize()) != self.digest.as_str() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "image changed during staging",
+                ));
+            }
             staged.flush().await?;
             std::os::unix::fs::chown(destination, Some(uid), Some(gid))?;
             tokio::fs::set_permissions(destination, std::fs::Permissions::from_mode(mode)).await
@@ -382,6 +454,7 @@ where
 
 fn managed_path(root: &Path, kind: ImageKind, digest: &str) -> PathBuf {
     match kind {
+        ImageKind::Data => root.join(data::filename(digest)),
         ImageKind::Kernel => root.join("kernels").join(digest).join("vmlinux"),
         ImageKind::Rootfs => root.join("rootfs").join(digest).join("rootfs.img"),
     }
@@ -812,6 +885,28 @@ mod tests {
                 std::fs::metadata(destination).unwrap().permissions().mode() & 0o777,
                 mode
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn staging_rejects_changed_kernel_and_rootfs_and_removes_copy() {
+        use std::os::unix::fs::MetadataExt;
+        let temp = tempfile::tempdir().unwrap();
+        let store = ImageStore::new(temp.path().into());
+        let digest = hex::encode(sha2::Sha256::digest(b"original"));
+        for kind in [ImageKind::Kernel, ImageKind::Rootfs] {
+            let path = managed_path(temp.path(), kind, &digest);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, b"original").unwrap();
+            let mut verified = store.resolve(kind, &digest).await.unwrap();
+            std::fs::write(&path, b"modified").unwrap();
+            let meta = path.metadata().unwrap();
+            let dest = temp.path().join("staged");
+            assert!(matches!(
+                verified.stage(&dest, 0o400, meta.uid(), meta.gid()).await,
+                Err(ImageError::Stage { source, .. }) if source.kind() == io::ErrorKind::InvalidData
+            ));
+            assert!(!dest.exists());
         }
     }
 

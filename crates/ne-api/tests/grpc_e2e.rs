@@ -92,6 +92,7 @@ async fn create_workspace_round_trips_through_api_and_supervisor() {
     let (client, _tmp) = stand_up_stack(|req| match req {
         SupervisorRequest::CreateWorkspace(c) => {
             SupervisorResponse::WorkspaceCreated(sup::WorkspaceCreated {
+                data_sha256: None,
                 workspace_id: c.workspace_id,
                 firecracker_pid: 7777,
                 vsock_host_socket: "/srv/jailer/firecracker/x/root/vsock.sock".into(),
@@ -116,6 +117,7 @@ async fn create_workspace_round_trips_through_api_and_supervisor() {
             workspace_id: "wks-rpc-1".into(),
             kernel_sha256: "11".repeat(32),
             rootfs_sha256: "22".repeat(32),
+            data_drive: None,
             rootfs_read_only: true,
             vcpu_count: 2,
             mem_size_mib: 512,

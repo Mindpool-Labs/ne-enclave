@@ -190,6 +190,7 @@ async fn ingress_routes_to_guest_service() {
             workspace_id: "ws-ing".to_string(),
             kernel_sha256,
             rootfs_sha256,
+            data_drive: None,
             rootfs_read_only: true,
             vcpu_count: 1,
             mem_size_mib: 128,

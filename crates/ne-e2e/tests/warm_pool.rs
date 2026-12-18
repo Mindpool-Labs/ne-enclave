@@ -188,6 +188,7 @@ fn tier_create_req(workspace_id: &str) -> CreateWorkspaceRequest {
         workspace_id: workspace_id.to_string(),
         kernel_sha256: String::new(),
         rootfs_sha256: String::new(),
+        data_drive: None,
         rootfs_read_only: true,
         vcpu_count: 1,
         mem_size_mib: 128,

@@ -64,6 +64,7 @@ impl BenchClient {
             workspace_id: p.workspace_id.clone(),
             kernel_sha256: p.kernel_sha256.clone(),
             rootfs_sha256: p.rootfs_sha256.clone(),
+            data_drive: None,
             rootfs_read_only: true,
             vcpu_count: p.vcpu_count,
             mem_size_mib: p.mem_size_mib,

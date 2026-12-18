@@ -375,6 +375,36 @@ impl VsockChannelFrame {
     }
 }
 
+/// Immutable secondary drive. The launcher reserves the drive ID `data`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReadOnlyDataDriveSpec {
+    /// SHA-256 of the complete block image.
+    #[serde(deserialize_with = "deserialize_data_digest")]
+    pub image_digest: String,
+}
+
+impl ReadOnlyDataDriveSpec {
+    /// Check the canonical digest for callers that construct requests directly.
+    pub fn is_valid(&self) -> bool {
+        self.image_digest.len() == 64
+            && self
+                .image_digest
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    }
+}
+
+fn deserialize_data_digest<'de, D: serde::Deserializer<'de>>(de: D) -> Result<String, D::Error> {
+    let spec = ReadOnlyDataDriveSpec {
+        image_digest: String::deserialize(de)?,
+    };
+    if !spec.is_valid() {
+        return Err(serde::de::Error::custom("invalid data image SHA-256"));
+    }
+    Ok(spec.image_digest)
+}
+
 /// Workspace launch specification.
 ///
 /// Sealed snapshots and attestation policy are outside the current request.
@@ -387,6 +417,9 @@ pub struct CreateWorkspaceRequest {
     pub kernel_sha256: String,
     /// Canonical lowercase SHA-256 digest of the managed guest rootfs image.
     pub rootfs_sha256: String,
+    /// Optional read-only data image for a standard cold boot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_drive: Option<ReadOnlyDataDriveSpec>,
     /// Whether the rootfs should be mounted read-only inside the guest.
     /// Required `true` for squashfs; ext4 may be either.
     pub rootfs_read_only: bool,
@@ -541,6 +574,9 @@ pub struct GetAttestationEvidenceRequest {
 /// Returned on successful workspace creation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceCreated {
+    /// SHA-256 of the attached read-only data image, if present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_sha256: Option<String>,
     /// Echoes the caller's [`CreateWorkspaceRequest::workspace_id`].
     pub workspace_id: String,
     /// Process id of the Firecracker process under jailer.
@@ -1102,6 +1138,7 @@ mod tests {
             workspace_id: "wks_01jABCDEF".into(),
             kernel_sha256: "11".repeat(32),
             rootfs_sha256: "22".repeat(32),
+            data_drive: None,
             rootfs_read_only: true,
             vcpu_count: 1,
             mem_size_mib: 256,
@@ -1121,6 +1158,7 @@ mod tests {
             workspace_id: "wks-net-1".into(),
             kernel_sha256: "11".repeat(32),
             rootfs_sha256: "22".repeat(32),
+            data_drive: None,
             rootfs_read_only: true,
             vcpu_count: 1,
             mem_size_mib: 256,
@@ -1156,7 +1194,25 @@ mod tests {
             "guest_vsock_cid":3,
             "kernel_boot_args":null
         }"#;
+        let mut invalid: serde_json::Value = serde_json::from_str(legacy).unwrap();
+        invalid["data_drive"] = serde_json::json!({"image_digest": "AA".repeat(32)});
+        assert!(serde_json::from_value::<SupervisorRequest>(invalid.clone()).is_err());
+        invalid["data_drive"] =
+            serde_json::json!({"image_digest": "ab".repeat(32), "path": "other"});
+        assert!(serde_json::from_value::<SupervisorRequest>(invalid.clone()).is_err());
+        invalid["data_drive"] = serde_json::json!({"image_digest": "ab".repeat(32)});
+        let parsed_drive: SupervisorRequest = serde_json::from_value(invalid.clone()).unwrap();
+        assert_eq!(
+            serde_json::to_value(parsed_drive).unwrap()["data_drive"],
+            invalid["data_drive"]
+        );
         let parsed: SupervisorRequest = serde_json::from_str(legacy).expect("legacy");
+        assert!(
+            serde_json::to_value(&parsed)
+                .unwrap()
+                .get("data_drive")
+                .is_none()
+        );
         if let SupervisorRequest::CreateWorkspace(c) = parsed {
             assert!(c.network.is_none());
         } else {
@@ -1167,6 +1223,7 @@ mod tests {
     #[test]
     fn workspace_created_response_roundtrips() {
         let resp = SupervisorResponse::WorkspaceCreated(WorkspaceCreated {
+            data_sha256: None,
             workspace_id: "wks_01jABCDEF".into(),
             firecracker_pid: 12345,
             vsock_host_socket: "/opt/ne-enclave/run/wks_01jABCDEF/vsock.sock".into(),
@@ -1183,6 +1240,7 @@ mod tests {
     #[test]
     fn workspace_created_response_with_network_roundtrips() {
         let resp = SupervisorResponse::WorkspaceCreated(WorkspaceCreated {
+            data_sha256: None,
             workspace_id: "wks-net-1".into(),
             firecracker_pid: 4242,
             vsock_host_socket: "/srv/jailer/firecracker/wks-net-1/root/vsock.sock".into(),
