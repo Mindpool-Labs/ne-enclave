@@ -225,6 +225,8 @@ pub struct CreateWorkspaceInput {
     pub kernel_sha256: String,
     /// Canonical lowercase SHA-256 digest of the managed guest rootfs image.
     pub rootfs_sha256: String,
+    /// Optional read-only secondary image.
+    pub data_drive: Option<ne_protocol::supervisor::ReadOnlyDataDriveSpec>,
     /// Mount the rootfs read-only inside the guest.
     pub rootfs_read_only: bool,
     /// Guest vCPU count; validated to `1..=255`.
@@ -364,16 +366,21 @@ impl RuntimeCore {
     ) -> Result<ne_protocol::supervisor::WorkspaceCreated, CoreError> {
         use ne_protocol::supervisor as sup;
 
+        if input.data_drive.as_ref().is_some_and(|d| !d.is_valid()) {
+            return Err(CoreError::Validation("invalid data image SHA-256".into()));
+        }
         let vcpu_count = u8::try_from(input.vcpu_count).map_err(|_| {
             CoreError::Validation(format!(
                 "vcpu_count must fit in u8, got {}",
                 input.vcpu_count
             ))
         })?;
+        let expected_digest = input.data_drive.as_ref().map(|d| d.image_digest.clone());
         let req = SupervisorRequest::CreateWorkspace(sup::CreateWorkspaceRequest {
-            workspace_id: input.workspace_id,
+            workspace_id: input.workspace_id.clone(),
             kernel_sha256: input.kernel_sha256,
             rootfs_sha256: input.rootfs_sha256,
+            data_drive: input.data_drive,
             rootfs_read_only: input.rootfs_read_only,
             vcpu_count,
             mem_size_mib: input.mem_size_mib,
@@ -390,7 +397,18 @@ impl RuntimeCore {
         });
 
         match self.call(req).await? {
-            SupervisorResponse::WorkspaceCreated(c) => Ok(c),
+            SupervisorResponse::WorkspaceCreated(created) => {
+                if let Some(expected_digest) = expected_digest
+                    && created.data_sha256.as_deref() != Some(expected_digest.as_str())
+                {
+                    self.destroy_workspace(input.workspace_id, 0).await?;
+                    return Err(CoreError::Supervisor {
+                        kind: SupervisorErrorKind::ImageDigestMismatch,
+                        message: "supervisor did not confirm the requested data image".into(),
+                    });
+                }
+                Ok(created)
+            }
             other => Err(Self::unexpected("CreateWorkspace", &other)),
         }
     }
@@ -890,15 +908,77 @@ mod tests {
         );
     }
 
+    fn data_workspace_input() -> CreateWorkspaceInput {
+        use ne_protocol::supervisor as sup;
+        CreateWorkspaceInput {
+            workspace_id: "wks-1".into(),
+            kernel_sha256: "11".repeat(32),
+            rootfs_sha256: "22".repeat(32),
+            data_drive: Some(sup::ReadOnlyDataDriveSpec {
+                image_digest: "ab".repeat(32),
+            }),
+            rootfs_read_only: true,
+            vcpu_count: 2,
+            mem_size_mib: 256,
+            guest_vsock_cid: 3,
+            kernel_boot_args: None,
+            network: Some(NetworkInput {
+                enable_egress: true,
+                allow_cidrs: vec!["10.0.0.0/8".into()],
+                allow_hostnames: vec!["*.github.com".into()],
+                privacy_router: true,
+                exposed_ports: vec![],
+            }),
+            tier: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn rejects_unconfirmed_data_drive_and_terminates_workspace() {
+        use ne_protocol::supervisor as sup;
+        for digest in [None, Some("cd".repeat(32))] {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let (core, _tmp) = make_core(move |req| match req {
+                SupervisorRequest::CreateWorkspace(c) => {
+                    SupervisorResponse::WorkspaceCreated(sup::WorkspaceCreated {
+                        data_sha256: digest.clone(),
+                        workspace_id: c.workspace_id,
+                        firecracker_pid: 42,
+                        vsock_host_socket: String::new(),
+                        jailer_chroot: String::new(),
+                        network: None,
+                        exec_backend: None,
+                        control_socket: None,
+                    })
+                }
+                SupervisorRequest::Terminate(t) => {
+                    tx.send(t.workspace_id.clone()).unwrap();
+                    SupervisorResponse::WorkspaceTerminated {
+                        workspace_id: t.workspace_id,
+                    }
+                }
+                other => panic!("unexpected: {other:?}"),
+            });
+            let err = core
+                .create_workspace(data_workspace_input())
+                .await
+                .unwrap_err();
+            assert_eq!(err.code(), "IMAGE_DIGEST_MISMATCH");
+            assert_eq!(rx.try_recv().unwrap(), "wks-1");
+        }
+    }
+
     #[tokio::test]
     async fn create_workspace_relays_and_maps_network() {
         use ne_protocol::supervisor as sup;
         let (core, _tmp) = make_core(|req| match req {
             SupervisorRequest::CreateWorkspace(c) => {
+                assert_eq!(c.data_drive.unwrap().image_digest, "ab".repeat(32));
                 let net = c.network.expect("network must reach supervisor");
                 assert!(net.enable_egress);
                 assert!(net.privacy_router.is_some(), "bool true -> Some(cfg)");
                 SupervisorResponse::WorkspaceCreated(sup::WorkspaceCreated {
+                    data_sha256: Some("ab".repeat(32)),
                     workspace_id: c.workspace_id,
                     firecracker_pid: 4242,
                     vsock_host_socket: "/x/vsock.sock".into(),
@@ -914,24 +994,7 @@ mod tests {
             },
         });
         let out = core
-            .create_workspace(CreateWorkspaceInput {
-                workspace_id: "wks-1".into(),
-                kernel_sha256: "11".repeat(32),
-                rootfs_sha256: "22".repeat(32),
-                rootfs_read_only: true,
-                vcpu_count: 2,
-                mem_size_mib: 256,
-                guest_vsock_cid: 3,
-                kernel_boot_args: None,
-                network: Some(NetworkInput {
-                    enable_egress: true,
-                    allow_cidrs: vec!["10.0.0.0/8".into()],
-                    allow_hostnames: vec!["*.github.com".into()],
-                    privacy_router: true,
-                    exposed_ports: vec![],
-                }),
-                tier: None,
-            })
+            .create_workspace(data_workspace_input())
             .await
             .expect("create");
         assert_eq!(out.workspace_id, "wks-1");
@@ -946,6 +1009,7 @@ mod tests {
             SupervisorRequest::CreateWorkspace(c) => {
                 assert_eq!(c.vcpu_count, 0);
                 SupervisorResponse::WorkspaceCreated(sup::WorkspaceCreated {
+                    data_sha256: None,
                     workspace_id: c.workspace_id,
                     firecracker_pid: 0,
                     vsock_host_socket: String::new(),
@@ -964,6 +1028,7 @@ mod tests {
             workspace_id: "w".into(),
             kernel_sha256: "11".repeat(32),
             rootfs_sha256: "22".repeat(32),
+            data_drive: None,
             rootfs_read_only: true,
             vcpu_count: 0,
             mem_size_mib: 256,
@@ -975,6 +1040,14 @@ mod tests {
         core.create_workspace(base())
             .await
             .expect("zero vcpu must reach profile-aware supervisor");
+        let mut invalid = base();
+        invalid.data_drive = Some(sup::ReadOnlyDataDriveSpec {
+            image_digest: "AB".repeat(32),
+        });
+        assert_eq!(
+            core.create_workspace(invalid).await.unwrap_err().code(),
+            "VALIDATION"
+        );
         let mut big = base();
         big.vcpu_count = 300;
         let over = core.create_workspace(big).await.expect_err("vcpu > 255");

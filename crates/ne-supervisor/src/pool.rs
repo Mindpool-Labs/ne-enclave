@@ -456,6 +456,7 @@ mod tests {
                 kernel_boot_args: String::new(),
                 kernel_sha256: "11".repeat(32),
                 rootfs_sha256: "22".repeat(32),
+                data_sha256: None,
                 rootfs_read_only: true,
             },
             pid,
@@ -635,6 +636,7 @@ mod tests {
             kernel_boot_args: String::new(),
             kernel_sha256: "11".repeat(32),
             rootfs_sha256: "22".repeat(32),
+            data_sha256: None,
             rootfs_read_only: true,
         };
         let rejected = pool
@@ -711,6 +713,7 @@ mod tests {
                     kernel_boot_args: String::new(),
                     kernel_sha256: "11".repeat(32),
                     rootfs_sha256: "22".repeat(32),
+                    data_sha256: None,
                     rootfs_read_only: true,
                 },
                 permit,

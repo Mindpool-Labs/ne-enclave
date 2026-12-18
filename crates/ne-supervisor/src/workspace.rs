@@ -1149,9 +1149,10 @@ fn configuration_measurement(
     networked: bool,
     kernel_sha256: &str,
     rootfs_sha256: &str,
+    data_sha256: Option<&str>,
 ) -> ne_attestation::Measurement {
     use sha2::{Digest, Sha256};
-    let canonical = serde_json::json!({
+    let mut canonical = serde_json::json!({
         "vcpu_count": vcpu_count,
         "mem_size_mib": mem_size_mib,
         "kernel_boot_args": kernel_boot_args,
@@ -1159,6 +1160,9 @@ fn configuration_measurement(
         "kernel_sha256": kernel_sha256,
         "rootfs_sha256": rootfs_sha256,
     });
+    if let Some(digest) = data_sha256 {
+        canonical["data_sha256"] = digest.into();
+    }
     let bytes = serde_json::to_vec(&canonical).unwrap_or_default();
     let digest = Sha256::digest(&bytes);
     ne_attestation::Measurement(digest.into())
@@ -1167,7 +1171,14 @@ fn configuration_measurement(
 /// Reject snapshot configurations that v5 cannot restore faithfully. This is
 /// pure so callers can run it before pausing a VM or allocating artifacts.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn snapshot_preflight(rootfs_read_only: bool, networked: bool) -> Result<(), &'static str> {
+fn snapshot_preflight(
+    rootfs_read_only: bool,
+    networked: bool,
+    data_attached: bool,
+) -> Result<(), &'static str> {
+    if data_attached {
+        return Err("snapshot of workspaces with a data drive is not supported");
+    }
     if !rootfs_read_only {
         return Err(
             "snapshot of writable-rootfs workspaces is not supported; create the workspace with rootfs_read_only=true",
@@ -1190,6 +1201,7 @@ fn measure_config(inst: &crate::firecracker::Instance) -> ne_attestation::Measur
         inst.network_slot.is_some(),
         &inst.kernel_sha256,
         &inst.rootfs_sha256,
+        inst.data_sha256.as_deref(),
     )
 }
 
@@ -1224,6 +1236,7 @@ mod measurement_tests {
             false,
             &"11".repeat(32),
             &"22".repeat(32),
+            None,
         );
         let other_kernel = configuration_measurement(
             2,
@@ -1232,6 +1245,7 @@ mod measurement_tests {
             false,
             &"33".repeat(32),
             &"22".repeat(32),
+            None,
         );
         let other_rootfs = configuration_measurement(
             2,
@@ -1240,7 +1254,21 @@ mod measurement_tests {
             false,
             &"11".repeat(32),
             &"44".repeat(32),
+            None,
         );
+        assert_ne!(
+            baseline,
+            configuration_measurement(
+                2,
+                512,
+                "console=ttyS0",
+                false,
+                &"11".repeat(32),
+                &"22".repeat(32),
+                Some(&"33".repeat(32))
+            )
+        );
+        assert!(snapshot_preflight(true, false, true).is_err());
         assert_ne!(baseline, other_kernel);
         assert_ne!(baseline, other_rootfs);
     }
@@ -1250,7 +1278,7 @@ mod measurement_tests {
         for live in [false, true] {
             let lifecycle = ne_protocol::supervisor::WorkspaceState::Running;
             let artifact_published = false;
-            let error = snapshot_preflight(false, false).unwrap_err();
+            let error = snapshot_preflight(false, false, false).unwrap_err();
             assert_eq!(
                 error,
                 "snapshot of writable-rootfs workspaces is not supported; create the workspace with rootfs_read_only=true"
@@ -1674,6 +1702,12 @@ impl WorkspaceManager {
         // Admission control: reject before reserving anything —
         // ahead of even the tier dispatch below, so both the cold-boot and
         // warm-pool paths are covered (both flow through `create`).
+        if req.data_drive.is_some() && (confidential || req.tier.is_some()) {
+            return SupervisorResponse::Error {
+                kind: SupervisorErrorKind::Unsupported,
+                message: "data drives require a standard cold boot".into(),
+            };
+        }
         if !confidential && req.mem_size_mib > self.max_workspace_mem_mib {
             return SupervisorResponse::Error {
                 kind: SupervisorErrorKind::InvalidRequest,
@@ -1758,15 +1792,23 @@ impl WorkspaceManager {
             Err(response) => return *response,
         };
 
-        // Resolve and verify both images before allocating a network slot or
+        // Resolve and verify all images before allocating a network slot or
         // creating any workspace/chroot state.
-        let verified_images = match ImageStore::new(self.cfg.image_store.clone())
+        let store = ImageStore::new(self.cfg.image_store.clone());
+        let mut verified_images = match store
             .resolve_pair(&req.kernel_sha256, &req.rootfs_sha256)
             .await
         {
             Ok(images) => images,
             Err(error) => return image_error_response(error),
         };
+
+        if let Some(spec) = &req.data_drive {
+            verified_images.data = match store.resolve(ImageKind::Data, &spec.image_digest).await {
+                Ok(image) => Some(image),
+                Err(error) => return image_error_response(error),
+            };
+        }
 
         // Provision network plumbing first so we can hand the TAP +
         // netns to Firecracker. On any failure here we exit without
@@ -1897,6 +1939,7 @@ impl WorkspaceManager {
                         prefix: slot.prefix,
                     });
                 let resp = WorkspaceCreated {
+                    data_sha256: instance.data_sha256.clone(),
                     workspace_id: instance.workspace_id.clone(),
                     firecracker_pid: instance.firecracker_pid,
                     vsock_host_socket: instance.vsock_host_socket.display().to_string(),
@@ -2057,6 +2100,7 @@ impl WorkspaceManager {
                 let ssh_addr = sandbox.ssh_addr;
                 let workspace_id = sandbox.workspace_id.clone();
                 let resp = WorkspaceCreated {
+                    data_sha256: None,
                     workspace_id: workspace_id.clone(),
                     // No Firecracker on the confidential tier — sentinel values.
                     firecracker_pid: 0,
@@ -2215,6 +2259,7 @@ impl WorkspaceManager {
                 }
             };
             let resp = WorkspaceCreated {
+                data_sha256: instance.data_sha256.clone(),
                 workspace_id: instance.workspace_id.clone(),
                 firecracker_pid: instance.firecracker_pid,
                 vsock_host_socket: instance.vsock_host_socket.display().to_string(),
@@ -2286,9 +2331,10 @@ impl WorkspaceManager {
                 .await
                 .map_err(|(kind, message)| SupervisorResponse::Error { kind, message })
         };
-        let ((instance, _machine_id), capacity_reservation) = match self
-            .boot_with_reserved_capacity(&req.workspace_id, vcpu_count, mem_size_mib, boot)
-            .await
+        let ((instance, _machine_id), capacity_reservation) = match Box::pin(
+            self.boot_with_reserved_capacity(&req.workspace_id, vcpu_count, mem_size_mib, boot),
+        )
+        .await
         {
             Ok(v) => v,
             Err(SupervisorResponse::Error { kind, message }) => {
@@ -2313,6 +2359,7 @@ impl WorkspaceManager {
             return capacity_error_response("pooled workspace ownership is incomplete");
         };
         let resp = WorkspaceCreated {
+            data_sha256: instance.data_sha256.clone(),
             workspace_id: instance.workspace_id.clone(),
             firecracker_pid: instance.firecracker_pid,
             vsock_host_socket: instance.vsock_host_socket.display().to_string(),
@@ -3045,9 +3092,11 @@ impl WorkspaceManager {
             // schema, so publishing such a snapshot would be unsound. This also
             // rejects networked sources because Firecracker bakes the host TAP
             // name into vmstate and restore cannot safely reconstruct it.
-            if let Err(reason) =
-                snapshot_preflight(instance.rootfs_read_only, instance.network_slot.is_some())
-            {
+            if let Err(reason) = snapshot_preflight(
+                instance.rootfs_read_only,
+                instance.network_slot.is_some(),
+                instance.data_sha256.is_some(),
+            ) {
                 return SupervisorResponse::Error {
                     kind: SupervisorErrorKind::SnapshotFailed,
                     message: format!("workspace {}: {reason}", req.workspace_id),
@@ -4284,6 +4333,7 @@ impl WorkspaceManager {
             return capacity_error_response("restored workspace ownership is incomplete");
         };
         let resp = WorkspaceCreated {
+            data_sha256: instance.data_sha256.clone(),
             workspace_id: instance.workspace_id.clone(),
             firecracker_pid: instance.firecracker_pid,
             vsock_host_socket: instance.vsock_host_socket.display().to_string(),
@@ -4378,9 +4428,10 @@ impl WorkspaceManager {
                 .await
                 .map_err(|(kind, message)| SupervisorResponse::Error { kind, message })
         };
-        let ((instance, machine_id), capacity_reservation) = match self
-            .boot_with_reserved_capacity(&req.new_workspace_id, vcpu_count, mem_size_mib, boot)
-            .await
+        let ((instance, machine_id), capacity_reservation) = match Box::pin(
+            self.boot_with_reserved_capacity(&req.new_workspace_id, vcpu_count, mem_size_mib, boot),
+        )
+        .await
         {
             Ok(v) => v,
             Err(SupervisorResponse::Error { kind, message }) => {
@@ -4882,6 +4933,7 @@ mod confidential_capacity_tests {
             workspace_id: "w".into(),
             kernel_sha256: String::new(),
             rootfs_sha256: String::new(),
+            data_drive: None,
             rootfs_read_only: false,
             vcpu_count: 0,
             mem_size_mib: 0,
@@ -5071,6 +5123,7 @@ mod tests {
                 kernel_boot_args: String::new(),
                 kernel_sha256: "11".repeat(32),
                 rootfs_sha256: "22".repeat(32),
+                data_sha256: None,
                 rootfs_read_only: true,
             },
             pid,
@@ -5471,6 +5524,7 @@ mod tests {
             kernel_boot_args: String::new(),
             kernel_sha256: "11".repeat(32),
             rootfs_sha256: "22".repeat(32),
+            data_sha256: None,
             rootfs_read_only: true,
         };
         mgr.instances.lock().await.insert(
@@ -5832,6 +5886,7 @@ mod tests {
                 kernel_boot_args: "console=ttyS0".into(),
                 kernel_sha256: "11".repeat(32),
                 rootfs_sha256: "22".repeat(32),
+                data_sha256: None,
                 rootfs_read_only: false,
             };
             let capacity_guard = mgr
@@ -5931,6 +5986,7 @@ mod tests {
             workspace_id: "w".into(),
             kernel_sha256: "11".repeat(32),
             rootfs_sha256: "22".repeat(32),
+            data_drive: None,
             rootfs_read_only: true,
             vcpu_count: 1,
             mem_size_mib: 128,
@@ -5959,6 +6015,7 @@ mod tests {
             workspace_id: "ws-mem".into(),
             kernel_sha256: "11".repeat(32),
             rootfs_sha256: "22".repeat(32),
+            data_drive: None,
             rootfs_read_only: true,
             vcpu_count: 1,
             mem_size_mib: 512,
@@ -5993,6 +6050,7 @@ mod tests {
             workspace_id: "ws-cap".into(),
             kernel_sha256: "11".repeat(32),
             rootfs_sha256: "22".repeat(32),
+            data_drive: None,
             rootfs_read_only: true,
             vcpu_count: 1,
             mem_size_mib: 128,
@@ -6052,6 +6110,7 @@ mod tests {
                 workspace_id: "ws-pool-cap".into(),
                 kernel_sha256: "11".repeat(32),
                 rootfs_sha256: "22".repeat(32),
+                data_drive: None,
                 rootfs_read_only: true,
                 vcpu_count: 1,
                 mem_size_mib: 128,
@@ -6138,6 +6197,7 @@ mod tests {
                     workspace_id: "bad-tier-digest".into(),
                     kernel_sha256,
                     rootfs_sha256,
+                    data_drive: None,
                     rootfs_read_only: true,
                     vcpu_count: 1,
                     mem_size_mib: 128,
@@ -6165,6 +6225,7 @@ mod tests {
                 workspace_id: "missing-digests".into(),
                 kernel_sha256: String::new(),
                 rootfs_sha256: String::new(),
+                data_drive: None,
                 rootfs_read_only: true,
                 vcpu_count: 1,
                 mem_size_mib: 128,
@@ -6217,6 +6278,7 @@ mod tests {
                 workspace_id: "missing-image".into(),
                 kernel_sha256: "11".repeat(32),
                 rootfs_sha256: "22".repeat(32),
+                data_drive: None,
                 rootfs_read_only: true,
                 vcpu_count: 1,
                 mem_size_mib: 128,

@@ -214,9 +214,9 @@ jobs:
         run: python -m build --outdir ../../staging
       - name: Assert candidate SDK filenames
         run: |
-          test -f staging/neuronedge-enclave-0.2.0.tgz
-          test -f staging/neuronedge_enclave-0.2.0-py3-none-any.whl
-          test -f staging/neuronedge_enclave-0.2.0.tar.gz
+          test -f staging/neuronedge-enclave-0.3.0.tgz
+          test -f staging/neuronedge_enclave-0.3.0-py3-none-any.whl
+          test -f staging/neuronedge_enclave-0.3.0.tar.gz
       - name: Verify static linkage
         run: |
           set -euo pipefail
@@ -618,13 +618,13 @@ jobs:
 
           python -m venv "$RUNNER_TEMP/ne-sdk-python"
           "$RUNNER_TEMP/ne-sdk-python/bin/pip" install \
-            staging/neuronedge_enclave-0.2.0-py3-none-any.whl
+            staging/neuronedge_enclave-0.3.0-py3-none-any.whl
           "$RUNNER_TEMP/ne-sdk-python/bin/python" deploy/smoke-sdk-python.py
 
           mkdir "$RUNNER_TEMP/ne-sdk-typescript"
           cd "$RUNNER_TEMP/ne-sdk-typescript"
           npm init -y
-          npm install "$GITHUB_WORKSPACE/staging/neuronedge-enclave-0.2.0.tgz"
+          npm install "$GITHUB_WORKSPACE/staging/neuronedge-enclave-0.3.0.tgz"
           cp "$GITHUB_WORKSPACE/deploy/smoke-sdk-typescript.mjs" .
           node smoke-sdk-typescript.mjs
 
@@ -711,7 +711,7 @@ jobs:
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
-          npm publish staging/neuronedge-enclave-0.2.0.tgz --access public
+          npm publish staging/neuronedge-enclave-0.3.0.tgz --access public
 
   pypi:
     name: PyPI publish
@@ -740,4 +740,4 @@ jobs:
           TWINE_USERNAME: __token__
           TWINE_PASSWORD: ${{ secrets.PYPI_TOKEN }}
         run: |
-          twine upload staging/neuronedge_enclave-0.2.0-py3-none-any.whl staging/neuronedge_enclave-0.2.0.tar.gz
+          twine upload staging/neuronedge_enclave-0.3.0-py3-none-any.whl staging/neuronedge_enclave-0.3.0.tar.gz

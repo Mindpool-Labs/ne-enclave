@@ -101,6 +101,11 @@ impl Runtime for RuntimeService {
                 workspace_id: r.workspace_id,
                 kernel_sha256: r.kernel_sha256,
                 rootfs_sha256: r.rootfs_sha256,
+                data_drive: r
+                    .data_drive
+                    .map(|d| ne_protocol::supervisor::ReadOnlyDataDriveSpec {
+                        image_digest: d.image_digest,
+                    }),
                 rootfs_read_only: r.rootfs_read_only,
                 vcpu_count: r.vcpu_count,
                 mem_size_mib: r.mem_size_mib,
@@ -998,6 +1003,7 @@ mod tests {
         let (svc, _tmp) = make_service(|req| match req {
             SupervisorRequest::CreateWorkspace(c) => {
                 SupervisorResponse::WorkspaceCreated(sup::WorkspaceCreated {
+                    data_sha256: None,
                     workspace_id: c.workspace_id,
                     firecracker_pid: 4242,
                     vsock_host_socket: "/srv/jailer/firecracker/x/root/vsock.sock".into(),
@@ -1017,6 +1023,7 @@ mod tests {
                 workspace_id: "wks-test-1".into(),
                 kernel_sha256: "11".repeat(32),
                 rootfs_sha256: "22".repeat(32),
+                data_drive: None,
                 rootfs_read_only: true,
                 vcpu_count: 1,
                 mem_size_mib: 256,
@@ -1063,6 +1070,7 @@ mod tests {
                     "privacy_router opt-in must round-trip to the supervisor"
                 );
                 SupervisorResponse::WorkspaceCreated(sup::WorkspaceCreated {
+                    data_sha256: None,
                     workspace_id: c.workspace_id,
                     firecracker_pid: 9001,
                     vsock_host_socket: "/srv/jailer/firecracker/x/root/vsock.sock".into(),
@@ -1088,6 +1096,7 @@ mod tests {
                 workspace_id: "wks-net-rpc".into(),
                 kernel_sha256: "11".repeat(32),
                 rootfs_sha256: "22".repeat(32),
+                data_drive: None,
                 rootfs_read_only: true,
                 vcpu_count: 1,
                 mem_size_mib: 256,
@@ -1120,6 +1129,7 @@ mod tests {
                 workspace_id: "wks-test-2".into(),
                 kernel_sha256: "11".repeat(32),
                 rootfs_sha256: "22".repeat(32),
+                data_drive: None,
                 rootfs_read_only: true,
                 vcpu_count: 300, // > u8::MAX
                 mem_size_mib: 256,

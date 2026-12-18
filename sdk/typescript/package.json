@@ -1,6 +1,6 @@
 {
   "name": "@neuronedge/enclave",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "TypeScript SDK for the NeuronEdge Enclave Runtime API.",
   "license": "Apache-2.0",
   "author": "Mindpool, Inc. <dev@mindpool.io>",

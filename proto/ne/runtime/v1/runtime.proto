@@ -201,6 +201,12 @@ message CreateWorkspaceRequest {
   // manager) may satisfy this request from a pre-warmed VM pool keyed
   // by this string. Callers that do not use pools omit the field.
   optional string tier = 10;
+  optional ReadOnlyDataDriveSpec data_drive = 11;
+}
+
+message ReadOnlyDataDriveSpec {
+  // SHA-256 of the immutable image, in 64 lowercase hexadecimal characters.
+  string image_digest = 1;
 }
 
 // Per-workspace network policy.

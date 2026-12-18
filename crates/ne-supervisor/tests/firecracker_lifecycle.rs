@@ -87,6 +87,7 @@ async fn firecracker_lifecycle_end_to_end() {
         workspace_id: workspace_id.clone(),
         kernel_sha256,
         rootfs_sha256,
+        data_drive: None,
         rootfs_read_only: true,
         vcpu_count: 1,
         mem_size_mib: 256,

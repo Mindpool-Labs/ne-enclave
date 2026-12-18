@@ -254,6 +254,7 @@ mod tests {
     ) -> (String, PathBuf) {
         let digest = hex::encode(Sha256::digest(bytes));
         let path = match kind {
+            crate::image::ImageKind::Data => panic!("snapshot does not support secondary drives"),
             crate::image::ImageKind::Kernel => store.join("kernels").join(&digest).join("vmlinux"),
             crate::image::ImageKind::Rootfs => {
                 store.join("rootfs").join(&digest).join("rootfs.img")
