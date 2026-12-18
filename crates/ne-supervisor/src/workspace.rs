@@ -2331,9 +2331,10 @@ impl WorkspaceManager {
                 .await
                 .map_err(|(kind, message)| SupervisorResponse::Error { kind, message })
         };
-        let ((instance, _machine_id), capacity_reservation) = match self
-            .boot_with_reserved_capacity(&req.workspace_id, vcpu_count, mem_size_mib, boot)
-            .await
+        let ((instance, _machine_id), capacity_reservation) = match Box::pin(
+            self.boot_with_reserved_capacity(&req.workspace_id, vcpu_count, mem_size_mib, boot),
+        )
+        .await
         {
             Ok(v) => v,
             Err(SupervisorResponse::Error { kind, message }) => {
@@ -4427,9 +4428,10 @@ impl WorkspaceManager {
                 .await
                 .map_err(|(kind, message)| SupervisorResponse::Error { kind, message })
         };
-        let ((instance, machine_id), capacity_reservation) = match self
-            .boot_with_reserved_capacity(&req.new_workspace_id, vcpu_count, mem_size_mib, boot)
-            .await
+        let ((instance, machine_id), capacity_reservation) = match Box::pin(
+            self.boot_with_reserved_capacity(&req.new_workspace_id, vcpu_count, mem_size_mib, boot),
+        )
+        .await
         {
             Ok(v) => v,
             Err(SupervisorResponse::Error { kind, message }) => {
