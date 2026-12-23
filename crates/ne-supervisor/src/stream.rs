@@ -616,6 +616,7 @@ pub struct ChannelOutcome {
 
 /// How the client-to-guest direction ended.
 enum ClientEnd {
+    LeaseLost,
     /// The client closed its connection.
     Eof,
     /// The client sent `Closed`.
@@ -656,6 +657,71 @@ fn elapsed_ms(start: Instant) -> u64 {
     millis(start.elapsed())
 }
 
+fn lease_remaining(exp_unix: u64, now: std::time::SystemTime) -> Option<Duration> {
+    let elapsed = now.duration_since(std::time::UNIX_EPOCH).ok()?;
+    Duration::from_secs(exp_unix)
+        .checked_sub(elapsed)
+        .filter(|d| !d.is_zero())
+}
+
+struct ViewportLease<'a> {
+    bound: &'a ActiveTakeoverLease,
+    receiver: watch::Receiver<Option<ActiveTakeoverLease>>,
+    deadline: Instant,
+    partial_line: AtomicBool,
+}
+
+impl ViewportLease<'_> {
+    fn valid(&self, current: &Option<ActiveTakeoverLease>) -> bool {
+        // Never acknowledge changes here. Even a revoke followed by an identical
+        // replacement ends this session. A closed registry cannot authorize input.
+        current.as_ref() == Some(self.bound)
+            && matches!(self.receiver.has_changed(), Ok(false))
+            && lease_remaining(self.bound.exp_unix, std::time::SystemTime::now()).is_some()
+            && Instant::now() < self.deadline
+    }
+
+    fn has_partial_line(&self) -> bool {
+        self.partial_line.load(Ordering::Relaxed)
+    }
+
+    async fn write(
+        &self,
+        writer: &mut (impl AsyncWrite + Unpin),
+        bytes: &[u8],
+    ) -> Result<(), ClientEnd> {
+        let mut remaining = bytes;
+        while !remaining.is_empty() {
+            let written = std::future::poll_fn(|cx| {
+                // Serialize each nonblocking dispatch with registry updates. Drop
+                // the read guard on Pending and check again on every retry.
+                let current = self.receiver.borrow();
+                if !self.valid(&current) {
+                    return std::task::Poll::Ready(Err(ClientEnd::LeaseLost));
+                }
+                std::pin::Pin::new(&mut *writer)
+                    .poll_write(cx, remaining)
+                    .map_err(ClientEnd::GuestWriteFailed)
+            })
+            .await?;
+            if written == 0 {
+                return Err(ClientEnd::GuestWriteFailed(
+                    std::io::ErrorKind::WriteZero.into(),
+                ));
+            }
+            let Some(next) = remaining.get(written..) else {
+                return Err(ClientEnd::GuestWriteFailed(
+                    std::io::ErrorKind::InvalidData.into(),
+                ));
+            };
+            remaining = next;
+            self.partial_line
+                .store(!remaining.is_empty(), Ordering::Relaxed);
+        }
+        Ok(())
+    }
+}
+
 /// Host-enforced V2 viewport relay on port `53`, strictly pinned to one verified
 /// [`ActiveTakeoverLease`] `(unit_id, jti, exp_unix)`.
 ///
@@ -689,41 +755,22 @@ where
     let bytes_to_guest = AtomicU64::new(0);
     let bytes_from_guest = AtomicU64::new(0);
 
-    let deadline_sys = std::time::UNIX_EPOCH + Duration::from_secs(bound_lease.exp_unix);
-    let Ok(remaining) = deadline_sys.duration_since(std::time::SystemTime::now()) else {
+    let deadline = lease_remaining(bound_lease.exp_unix, std::time::SystemTime::now())
+        .and_then(|remaining| start.checked_add(remaining));
+    let Some(deadline) = deadline else {
         return ChannelOutcome {
-            reason: "bound takeover lease already expired".to_owned(),
+            reason: "expired or invalid takeover deadline".to_owned(),
             error: Some(SupervisorErrorKind::Unauthorized),
             bytes_to_guest: 0,
             bytes_from_guest: 0,
         };
     };
-    if remaining.is_zero() {
-        return ChannelOutcome {
-            reason: "bound takeover lease already expired".to_owned(),
-            error: Some(SupervisorErrorKind::Unauthorized),
-            bytes_to_guest: 0,
-            bytes_from_guest: 0,
-        };
-    }
-    let lease_deadline_instant = Instant::now() + remaining;
-
-    // Confirm the bound lease is still the active lease before injecting TakeoverStarted.
-    let lease_matches = |cur: &Option<ActiveTakeoverLease>| -> bool {
-        cur.as_ref().is_some_and(|l| {
-            l.jti == bound_lease.jti
-                && l.unit_id == bound_lease.unit_id
-                && l.exp_unix == bound_lease.exp_unix
-        })
+    let lease = ViewportLease {
+        bound: &bound_lease,
+        receiver: lease_rx.clone(),
+        deadline,
+        partial_line: AtomicBool::new(false),
     };
-    if !lease_matches(&lease_rx.borrow()) {
-        return ChannelOutcome {
-            reason: "bound takeover lease was revoked before channel open".to_owned(),
-            error: Some(SupervisorErrorKind::Unauthorized),
-            bytes_to_guest: 0,
-            bytes_from_guest: 0,
-        };
-    }
 
     let start_frame = ViewportRelayFrameV2::TakeoverStarted {
         protocol_version: VIEWPORT_RELAY_PROTOCOL_VERSION_V2,
@@ -731,41 +778,35 @@ where
         exp_unix: bound_lease.exp_unix,
         human_intent_secret: bound_lease.human_intent_secret.clone(),
     };
-    if let Ok(encoded) = encode_line(&start_frame) {
-        let open_timeout = frame_timeout.min(remaining);
-        let written = tokio::time::timeout(open_timeout, async {
-            guest_wr.write_all(&encoded).await?;
-            guest_wr.flush().await
-        })
-        .await;
-        if !matches!(written, Ok(Ok(()))) {
-            return ChannelOutcome {
-                reason: "failed or timed out injecting TakeoverStarted into guest".to_owned(),
-                error: Some(SupervisorErrorKind::GuestUnreachable),
-                bytes_to_guest: 0,
-                bytes_from_guest: 0,
-            };
-        }
+    let opened = async {
+        let encoded = encode_line(&start_frame).map_err(ClientEnd::GuestWriteFailed)?;
+        lease.write(&mut guest_wr, &encoded).await?;
         bytes_to_guest.fetch_add(encoded.len() as u64, Ordering::Relaxed);
+        Ok::<_, ClientEnd>(())
+    };
+    let open_result = tokio::select! {
+        _ = lease_rx.changed() => Err(ClientEnd::LeaseLost),
+        () = tokio::time::sleep_until(deadline) => Err(ClientEnd::LeaseLost),
+        result = tokio::time::timeout(frame_timeout, opened) => result.unwrap_or(Err(ClientEnd::FrameTimeout)),
+    };
+    if let Err(error) = open_result {
+        let (kind, reason) = if matches!(error, ClientEnd::LeaseLost) {
+            (SupervisorErrorKind::Unauthorized, "inactive takeover lease")
+        } else {
+            (
+                SupervisorErrorKind::GuestUnreachable,
+                "failed to inject TakeoverStarted into guest",
+            )
+        };
+        return ChannelOutcome {
+            reason: reason.to_owned(),
+            error: Some(kind),
+            bytes_to_guest: 0,
+            bytes_from_guest: 0,
+        };
     }
 
-    let lease_deadline = tokio::time::sleep_until(lease_deadline_instant);
-
-    let lease_rx_guest = lease_rx.clone();
-    let lease_rx_client = lease_rx.clone();
-
     let end = {
-        let lease_watch = async {
-            loop {
-                if lease_rx.changed().await.is_err() {
-                    return;
-                }
-                if !lease_matches(&lease_rx.borrow()) {
-                    return;
-                }
-            }
-        };
-
         let to_guest = async {
             let mut line = String::new();
             loop {
@@ -837,20 +878,14 @@ where
                             return ClientEnd::Violation("failed to serialize V2 frame".to_owned());
                         };
                         encoded.push(b'\n');
-                        // Re-verify lease identity and expiry immediately before writing to guest.
-                        if Instant::now() >= lease_deadline_instant
-                            || !lease_matches(&lease_rx_guest.borrow())
+                        match tokio::time::timeout(
+                            frame_timeout,
+                            lease.write(&mut guest_wr, &encoded),
+                        )
+                        .await
                         {
-                            return ClientEnd::Closed;
-                        }
-                        let write = tokio::time::timeout(frame_timeout, async {
-                            guest_wr.write_all(&encoded).await?;
-                            guest_wr.flush().await
-                        })
-                        .await;
-                        match write {
                             Ok(Ok(())) => {}
-                            Ok(Err(e)) => return ClientEnd::GuestWriteFailed(e),
+                            Ok(Err(e)) => return e,
                             Err(_) => {
                                 return ClientEnd::GuestWriteFailed(std::io::Error::new(
                                     std::io::ErrorKind::TimedOut,
@@ -909,9 +944,7 @@ where
                             ));
                         };
                         // Re-verify lease identity and expiry immediately before writing to client.
-                        if Instant::now() >= lease_deadline_instant
-                            || !lease_matches(&lease_rx_client.borrow())
-                        {
+                        if !lease.valid(&lease.receiver.borrow()) {
                             return GuestEnd::Closed;
                         }
                         match write_line_within(client_wr, &frame, frame_timeout).await {
@@ -946,20 +979,33 @@ where
         tokio::select! {
             c = to_guest => ChannelEnd::Client(c),
             g = to_client => ChannelEnd::Guest(g),
-            () = lease_watch => ChannelEnd::Lifetime,
-            () = lease_deadline => ChannelEnd::Lifetime,
+            _ = lease_rx.changed() => ChannelEnd::Client(ClientEnd::LeaseLost),
+            () = tokio::time::sleep_until(deadline) => ChannelEnd::Client(ClientEnd::LeaseLost),
             () = idle => ChannelEnd::Idle,
             () = lifetime => ChannelEnd::Lifetime,
         }
     };
 
+    // Either direction can observe the loss before the watch task runs.
+    let end = if lease.valid(&lease.receiver.borrow()) {
+        end
+    } else {
+        ChannelEnd::Client(ClientEnd::LeaseLost)
+    };
+
+    let needs_newline = lease.has_partial_line();
     // Unconditionally inject TakeoverEnded into the guest before tearing down both halves.
+    // If a prior input write was cut off mid-line, terminate that partial line first so
+    // TakeoverEnded is always parsed on its own NDJSON line.
     let end_frame = ViewportRelayFrameV2::TakeoverEnded {
         protocol_version: VIEWPORT_RELAY_PROTOCOL_VERSION_V2,
         takeover_request_id: bound_lease.takeover_request_id,
     };
     if let Ok(encoded) = encode_line(&end_frame) {
         let _ = tokio::time::timeout(limits.notify_timeout, async {
+            if needs_newline {
+                let _ = guest_wr.write_all(b"\n").await;
+            }
             let _ = guest_wr.write_all(&encoded).await;
             let _ = guest_wr.flush().await;
         })
@@ -970,6 +1016,17 @@ where
     drop(guest_wr);
 
     let (reason, error, notify) = match end {
+        ChannelEnd::Client(ClientEnd::LeaseLost) => {
+            let message = "takeover lease expired or inactive".to_owned();
+            (
+                message.clone(),
+                Some(SupervisorErrorKind::Unauthorized),
+                Some(VsockChannelFrame::Error {
+                    kind: SupervisorErrorKind::Unauthorized,
+                    message,
+                }),
+            )
+        }
         ChannelEnd::Client(ClientEnd::Closed) => (
             "client closed viewport channel".to_owned(),
             None,
@@ -1237,6 +1294,11 @@ where
         ChannelEnd::Client(ClientEnd::Eof) => {
             (None, "client closed the connection".to_string(), None)
         }
+        ChannelEnd::Client(ClientEnd::LeaseLost) => (
+            Some(SupervisorErrorKind::Unauthorized),
+            "inactive takeover lease".to_owned(),
+            None,
+        ),
         ChannelEnd::Client(ClientEnd::Closed) => {
             let reason = "client closed the channel".to_string();
             (
@@ -1330,6 +1392,83 @@ mod tests {
     use super::*;
     use ne_protocol::guest::encode_bounded_chunk;
     use tokio::io::{DuplexStream, ReadHalf, WriteHalf};
+
+    #[test]
+    fn lease_deadline_is_exclusive_and_clock_errors_deny_input() {
+        use std::time::UNIX_EPOCH;
+        let deadline = UNIX_EPOCH + Duration::from_secs(10);
+        let tick = Duration::from_nanos(1);
+        assert_eq!(lease_remaining(10, deadline - tick), Some(tick));
+        assert_eq!(lease_remaining(10, deadline), None);
+        assert_eq!(lease_remaining(10, deadline + tick), None);
+        assert_eq!(lease_remaining(10, UNIX_EPOCH - tick), None);
+        assert_eq!(
+            lease_remaining(u64::MAX, UNIX_EPOCH),
+            Some(Duration::from_secs(u64::MAX))
+        );
+    }
+
+    fn test_lease() -> ActiveTakeoverLease {
+        ActiveTakeoverLease {
+            unit_id: "unit".into(),
+            takeover_request_id: "request".into(),
+            jti: "token".into(),
+            exp_unix: u64::MAX,
+            human_intent_secret: "ab".repeat(16),
+        }
+    }
+
+    #[tokio::test]
+    async fn missing_mismatched_and_elapsed_leases_cannot_write() {
+        let bound = test_lease();
+        let mut other = bound.clone();
+        other.takeover_request_id = "other".into();
+        let now = Instant::now();
+        let later = now + Duration::from_secs(60);
+        for (active, deadline) in [
+            (None, later),
+            (Some(other), later),
+            (Some(bound.clone()), now),
+        ] {
+            let (_sender, receiver) = watch::channel(active);
+            let lease = ViewportLease {
+                bound: &bound,
+                receiver,
+                deadline,
+                partial_line: AtomicBool::new(false),
+            };
+            let mut bytes = Vec::new();
+            assert!(matches!(
+                lease.write(&mut bytes, b"input\n").await,
+                Err(ClientEnd::LeaseLost)
+            ));
+            assert!(bytes.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn partial_input_write_rechecks_revocation_before_retry() -> std::io::Result<()> {
+        let bound = test_lease();
+        let (sender, receiver) = watch::channel(Some(bound.clone()));
+        let lease = ViewportLease {
+            bound: &bound,
+            receiver,
+            deadline: Instant::now() + Duration::from_secs(60),
+            partial_line: AtomicBool::new(false),
+        };
+        let (mut writer, mut reader) = tokio::io::duplex(1);
+        let mut write = std::pin::pin!(lease.write(&mut writer, b"x\n"));
+        tokio::select! {
+            biased;
+            _ = &mut write => return Err(std::io::Error::other("write did not stall")),
+            () = std::future::ready(()) => {}
+        }
+        sender.send_replace(None);
+        assert_eq!(reader.read_u8().await?, b'x');
+        assert!(matches!(write.await, Err(ClientEnd::LeaseLost)));
+        assert!(lease.has_partial_line());
+        Ok(())
+    }
 
     /// A guest connection over a socket pair (no bind needed) and the mock
     /// guest's end.
