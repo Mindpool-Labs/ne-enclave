@@ -47,6 +47,11 @@ pub struct ActiveTakeoverLease {
     pub human_intent_secret: String,
 }
 
+struct VerifiedViewportLease {
+    active: ActiveTakeoverLease,
+    receiver: watch::Receiver<Option<ActiveTakeoverLease>>,
+}
+
 #[derive(Debug, Default)]
 struct TakeoverLeaseRegistry {
     channels: Mutex<HashMap<String, watch::Sender<Option<ActiveTakeoverLease>>>>,
@@ -56,8 +61,10 @@ impl TakeoverLeaseRegistry {
     fn set(&self, workspace_id: &str, lease: Option<ActiveTakeoverLease>) {
         let mut map = self.channels.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(tx) = map.get(workspace_id) {
-            // `send_replace` updates stored value unconditionally even with zero active receivers.
-            let _ = tx.send_replace(lease);
+            // An idempotent update must not invalidate existing subscriptions.
+            if *tx.borrow() != lease {
+                tx.send_replace(lease);
+            }
         } else {
             let (tx, _rx) = watch::channel(lease);
             map.insert(workspace_id.to_owned(), tx);
@@ -79,16 +86,12 @@ impl TakeoverLeaseRegistry {
         false
     }
 
-    fn current(&self, workspace_id: &str) -> Option<ActiveTakeoverLease> {
+    fn subscribe(
+        &self,
+        workspace_id: &str,
+    ) -> Option<watch::Receiver<Option<ActiveTakeoverLease>>> {
         let map = self.channels.lock().unwrap_or_else(PoisonError::into_inner);
-        map.get(workspace_id).and_then(|tx| tx.borrow().clone())
-    }
-
-    fn subscribe(&self, workspace_id: &str) -> watch::Receiver<Option<ActiveTakeoverLease>> {
-        let mut map = self.channels.lock().unwrap_or_else(PoisonError::into_inner);
-        map.entry(workspace_id.to_owned())
-            .or_insert_with(|| watch::channel(None).0)
-            .subscribe()
+        map.get(workspace_id).map(watch::Sender::subscribe)
     }
 
     fn clear(&self, workspace_id: &str) {
@@ -99,10 +102,11 @@ impl TakeoverLeaseRegistry {
     }
 }
 
-fn current_unix_secs() -> u64 {
+fn current_unix_secs() -> Option<u64> {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
+        .ok()
+        .map(|d| d.as_secs())
 }
 
 /// Longest workspace id a streaming request may name.
@@ -505,7 +509,7 @@ impl Dispatcher {
     fn verify_viewport_lease(
         &self,
         req: &OpenVsockChannelRequest,
-    ) -> Result<ActiveTakeoverLease, (SupervisorErrorKind, String)> {
+    ) -> Result<VerifiedViewportLease, (SupervisorErrorKind, String)> {
         let Some(token) = &req.lease_token else {
             return Err((
                 SupervisorErrorKind::Unauthorized,
@@ -519,11 +523,22 @@ impl Dispatcher {
                     .to_owned(),
             ));
         };
-        let now = current_unix_secs();
+        let now = current_unix_secs().ok_or_else(|| {
+            (
+                SupervisorErrorKind::Unauthorized,
+                "invalid lease clock".to_owned(),
+            )
+        })?;
         token
             .verify(vk, now)
             .map_err(|e| (SupervisorErrorKind::Unauthorized, e.to_string()))?;
-        let Some(active) = self.takeover_leases.current(&req.workspace_id) else {
+        let Some(receiver) = self.takeover_leases.subscribe(&req.workspace_id) else {
+            return Err((
+                SupervisorErrorKind::Unauthorized,
+                "no takeover lease for workspace".to_owned(),
+            ));
+        };
+        let Some(active) = receiver.borrow().clone() else {
             return Err((
                 SupervisorErrorKind::Unauthorized,
                 "no active takeover lease for workspace".to_owned(),
@@ -541,7 +556,7 @@ impl Dispatcher {
                 "takeover lease token does not match active supervisor lease".to_owned(),
             ));
         }
-        Ok(active)
+        Ok(VerifiedViewportLease { active, receiver })
     }
 
     /// Serve one streaming request on the general IPC socket.
@@ -764,14 +779,13 @@ impl Dispatcher {
                         .await;
                 }
             };
-            let lease_rx = self.takeover_leases.subscribe(&req.workspace_id);
             crate::stream::relay_viewport_v2_channel(
                 conn,
                 client_rd,
                 client_wr,
                 &self.stream_limits,
-                verified_lease,
-                lease_rx,
+                verified_lease.active,
+                verified_lease.receiver,
             )
             .await
         } else {
@@ -1294,7 +1308,7 @@ mod tests {
         ));
 
         // SetTakeoverLease succeeds on BrowserTool and fails Unauthorized on BrowserViewport.
-        let exp = current_unix_secs() + 60;
+        let exp = current_unix_secs().unwrap_or_default() + 60;
         let lease_req = SupervisorRequest::SetTakeoverLease(SetTakeoverLeaseRequest {
             workspace_id: "ws-b1".into(),
             unit_id: "unit-1".into(),
