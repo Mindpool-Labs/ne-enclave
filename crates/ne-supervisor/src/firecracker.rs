@@ -313,6 +313,7 @@ struct JailedFirecracker {
 /// (snapshot load). Returns the live child + resolved host paths.
 async fn spawn_jailed_firecracker(
     cfg: &mut LaunchConfig,
+    check_lease: impl FnOnce() -> Result<(), LaunchError>,
 ) -> Result<JailedFirecracker, LaunchError> {
     // S2-F1 (Critical) backstop: validate the id BEFORE it is joined into any
     // host path or passed to the jailer. `launch()` also checks this, but
@@ -398,6 +399,8 @@ async fn spawn_jailed_firecracker(
             .arg("--")
             .arg("--api-sock")
             .arg(api_socket_in_chroot);
+        // Image staging can outlast the lease. Recheck at the spawn boundary.
+        check_lease()?;
         let mut child = jailer_cmd.kill_on_drop(true).spawn()?;
 
         let firecracker_pid = child.id().ok_or_else(|| {
@@ -452,14 +455,22 @@ async fn spawn_jailed_firecracker(
 
 /// Launch one workspace. On error all partial host state is cleaned
 /// up (chroot directory, jailer process if it spawned).
-pub async fn launch(mut cfg: LaunchConfig) -> Result<Instance, LaunchError> {
+pub async fn launch(cfg: LaunchConfig) -> Result<Instance, LaunchError> {
+    launch_checked(cfg, || Ok(())).await
+}
+
+pub(crate) async fn launch_checked(
+    mut cfg: LaunchConfig,
+    check_lease: impl Fn() -> Result<(), LaunchError>,
+) -> Result<Instance, LaunchError> {
     if !is_valid_jailer_id(&cfg.workspace_id) {
         return Err(LaunchError::InvalidWorkspaceId(cfg.workspace_id));
     }
     let (kernel_sha256, rootfs_sha256) = cfg.verified_images.digests();
     let kernel_sha256 = kernel_sha256.to_owned();
     let rootfs_sha256 = rootfs_sha256.to_owned();
-    let mut jailed = spawn_jailed_firecracker(&mut cfg).await?;
+    check_lease()?;
+    let mut jailed = spawn_jailed_firecracker(&mut cfg, &check_lease).await?;
 
     // Configure the microVM. The order here matters: machine-config
     // sets vCPU/memory budgets, boot-source loads the kernel, drives
@@ -543,6 +554,7 @@ pub async fn launch(mut cfg: LaunchConfig) -> Result<Instance, LaunchError> {
             )
             .await?;
         }
+        check_lease()?;
         api_put(
             &jailed.api_socket_host,
             "/actions",
@@ -1939,7 +1951,7 @@ pub async fn restore(mut cfg: RestoreLaunchConfig) -> Result<Instance, LaunchErr
     let kernel_sha256 = kernel_sha256.to_owned();
     let rootfs_sha256 = rootfs_sha256.to_owned();
     // Boot the jailed FC (stages rootfs+kernel, waits for api socket).
-    let jailed = spawn_jailed_firecracker(&mut cfg.launch).await?;
+    let jailed = spawn_jailed_firecracker(&mut cfg.launch, || Ok(())).await?;
 
     // Stage the snapshot mem/vmstate into the chroot and issue the load.
     // Capture the first error rather than `?`-ing out: restore copies a

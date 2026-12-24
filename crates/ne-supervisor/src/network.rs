@@ -37,7 +37,7 @@ use std::process::Stdio;
 use ne_protocol::audit::EventType;
 use thiserror::Error;
 use tokio::io::{AsyncBufReadExt, BufReader};
-use tokio::process::Command;
+use tokio::process::{Child, Command};
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
@@ -190,8 +190,8 @@ pub struct NetworkSlot {
     pub masquerade_installed: bool,
     /// PID of the per-workspace `ne-dns-filter` process when one
     /// was spawned (only when `policy.allow_hostnames` was
-    /// non-empty). Teardown sends SIGTERM to this PID and best-
-    /// effort waits for it. `None` means no DNS filter was spawned;
+    /// non-empty). Teardown sends SIGTERM, forces a stop if necessary,
+    /// and waits for exit. `None` means no DNS filter was spawned,
     /// either the allowlist was empty or the supervisor was
     /// configured without a filter binary path.
     pub dns_filter_pid: Option<u32>,
@@ -287,6 +287,7 @@ struct Inner {
     /// own stderr log, not the supervisor's signed chain.
     audit: Option<AuditLog>,
     slots: Mutex<Vec<bool>>,
+    helpers: Mutex<std::collections::HashMap<(u8, u32), Child>>,
 }
 
 impl NetworkController {
@@ -328,6 +329,7 @@ impl NetworkController {
                 audit,
                 // index 0 unused so the slot number lines up 1:1 with
                 // the `169.254.<slot>.0/24` octet.
+                helpers: Mutex::default(),
                 slots: Mutex::new(vec![true; (MAX_SLOT as usize) + 1]),
             }),
         }
@@ -542,10 +544,10 @@ impl NetworkController {
             // the netns. The host_addr (169.254.X.1) lives in the
             // root netns; the filter spawned via `ip netns exec`
             // can't bind to it.
-            let (pid, relay) =
+            let (pid, child, relay) =
                 self.spawn_dns_filter(workspace_id, &netns, &guest_addr, filter_bin, policy)?;
             self.install_dns_redirect(&netns, &guest_addr).await?;
-            Some((pid, relay))
+            Some((pid, child, relay))
         } else {
             warn!(
                 workspace_id,
@@ -554,11 +556,6 @@ impl NetworkController {
             );
             None
         };
-        let (dns_filter_pid, dns_audit_relay) = match dns_filter_pid {
-            Some((pid, relay)) => (Some(pid), relay),
-            None => (None, None),
-        };
-
         // Privacy router: spawn one ne-privacy-router process per
         // workspace inside the workspace netns, then install iptables
         // DNAT in the netns redirecting TCP/80 egress to it. Mirrors
@@ -570,10 +567,10 @@ impl NetworkController {
             &self.inner.privacy_router_binary,
             &self.inner.privacy_router_policy,
         ) {
-            let (pid, relay) =
+            let (pid, child, relay) =
                 self.spawn_privacy_router(workspace_id, &netns, &guest_addr, bin, policy_path)?;
             self.install_privacy_dnat(&netns, &guest_addr).await?;
-            Some((pid, relay))
+            Some((pid, child, relay))
         } else {
             warn!(
                 workspace_id,
@@ -582,8 +579,21 @@ impl NetworkController {
             );
             None
         };
+        // Until setup succeeds, dropping either child stops it on error.
+        let mut helpers = self.inner.helpers.lock().await;
+        let (dns_filter_pid, dns_audit_relay) = match dns_filter_pid {
+            Some((pid, child, relay)) => {
+                helpers.insert((slot, pid), child);
+                (Some(pid), relay)
+            }
+            None => (None, None),
+        };
+
         let (privacy_router_pid, privacy_audit_relay) = match privacy_spawn {
-            Some((pid, relay)) => (Some(pid), relay),
+            Some((pid, child, relay)) => {
+                helpers.insert((slot, pid), child);
+                (Some(pid), relay)
+            }
             None => (None, None),
         };
 
@@ -610,11 +620,10 @@ impl NetworkController {
         })
     }
 
-    /// Tear down the resources owned by `slot`. Best-effort: each
-    /// step's failure is logged but doesn't short-circuit the
-    /// teardown — we want to reclaim as much as possible even when
-    /// one piece is wedged.
+    /// Tear down the resources owned by `slot`. Keep the slot reserved
+    /// unless all cleanup succeeds. Attempt every independent step.
     pub async fn teardown(&self, slot: NetworkSlot) -> Result<(), NetworkError> {
+        let mut failure = None;
         info!(workspace_id = %slot.workspace_id, netns = %slot.netns, "tearing down workspace network");
 
         // Remove iptables state first so we don't leak rules if a
@@ -624,12 +633,14 @@ impl NetworkController {
             && let Err(e) = self.delete_masquerade_rule(slot.slot).await
         {
             warn!(error = %e, slot = slot.slot, "MASQUERADE delete failed");
+            failure.get_or_insert(e);
         }
         if let Err(e) = self
             .uninstall_forward_chain(slot.slot, &slot.forward_chain)
             .await
         {
             warn!(error = %e, chain = %slot.forward_chain, "FORWARD chain delete failed");
+            failure.get_or_insert(e);
         }
         // Remove the anti-spoof rule; it references `-i <veth>`,
         // which outlives the netns, so iptables keeps a stale rule otherwise.
@@ -638,30 +649,22 @@ impl NetworkController {
             .await
         {
             warn!(error = %e, veth = %slot.veth_host, "anti-spoof rule delete failed");
+            failure.get_or_insert(e);
         }
-        // Stop the DNS filter before deleting the netns. Sending
-        // SIGTERM lets it close cleanly; if it ignores us, the
-        // ensuing `ip netns del` will yank it.
-        if let Some(pid) = slot.dns_filter_pid
-            && let Err(e) = signal_pid(pid, nix::sys::signal::Signal::SIGTERM)
+        // Deleting a named namespace does not stop processes using it.
+        for pid in [slot.dns_filter_pid, slot.privacy_router_pid]
+            .into_iter()
+            .flatten()
         {
-            warn!(error = %e, pid, "SIGTERM to ne-dns-filter failed");
+            if let Err(error) = self.stop_helper(slot.slot, pid).await {
+                warn!(%error, pid, "network helper exit unconfirmed");
+                failure.get_or_insert(error);
+            }
         }
-        // The relay task ends naturally when the filter's stdout
-        // closes, but abort defensively so a wedged child holding
-        // the pipe open doesn't leak the task.
-        if let Some(relay) = slot.dns_audit_relay {
-            relay.abort();
-        }
-        // Same SIGTERM + relay-abort dance for the privacy router.
-        // Order doesn't matter relative to the DNS filter — both
-        // live inside the netns that's about to disappear.
-        if let Some(pid) = slot.privacy_router_pid
-            && let Err(e) = signal_pid(pid, nix::sys::signal::Signal::SIGTERM)
+        for relay in [slot.dns_audit_relay, slot.privacy_audit_relay]
+            .into_iter()
+            .flatten()
         {
-            warn!(error = %e, pid, "SIGTERM to ne-privacy-router failed");
-        }
-        if let Some(relay) = slot.privacy_audit_relay {
             relay.abort();
         }
         // Remove the host-side route into the guest /30 before
@@ -685,23 +688,52 @@ impl NetworkController {
                 .await
             {
                 warn!(error = %e, slot = slot.slot, "guest-subnet host route delete failed");
+                failure.get_or_insert(e);
             }
         }
-        // Deleting the netns also reclaims everything inside it
-        // (TAP, veth peer, route). The host-side veth was paired so
-        // it's already gone too once the netns drops it; an explicit
-        // `ip link del` is belt-and-suspenders.
+        // Delete the pair first. Removing the namespace first can make
+        // a successful cleanup indistinguishable from a missing device.
+        if let Err(e) = self.run("ip", &["link", "del", &slot.veth_host]).await {
+            warn!(error = %e, veth = %slot.veth_host, "veth delete failed");
+            failure.get_or_insert(e);
+        }
         if let Err(e) = self.run("ip", &["netns", "del", &slot.netns]).await {
             warn!(error = %e, netns = %slot.netns, "netns delete failed");
+            failure.get_or_insert(e);
         }
-        if let Err(e) = self.run("ip", &["link", "del", &slot.veth_host]).await {
-            // Often returns "Cannot find device" — that's fine, the
-            // netns delete already reclaimed it.
-            debug!(error = %e, veth = %slot.veth_host, "veth delete (already gone is ok)");
+        if let Some(error) = failure {
+            return Err(error);
         }
-
         self.release_slot(slot.slot).await;
         Ok(())
+    }
+
+    async fn stop_helper(&self, slot: u8, pid: u32) -> Result<(), NetworkError> {
+        let Some(mut child) = self.inner.helpers.lock().await.remove(&(slot, pid)) else {
+            return Err(NetworkError::Command {
+                program: "network helper".into(),
+                stderr: "missing child handle".into(),
+            });
+        };
+        let error = |e: std::io::Error| NetworkError::Command {
+            program: "network helper".into(),
+            stderr: e.to_string(),
+        };
+        if child.try_wait().map_err(error)?.is_some() {
+            return Ok(());
+        }
+        // The unreaped child pins the PID until wait completes.
+        if signal_pid(pid, nix::sys::signal::Signal::SIGTERM).is_ok()
+            && let Ok(result) =
+                tokio::time::timeout(std::time::Duration::from_secs(2), child.wait()).await
+        {
+            result.map_err(error)?;
+            return Ok(());
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(2), child.kill())
+            .await
+            .map_err(|_| error(std::io::ErrorKind::TimedOut.into()))?
+            .map_err(error)
     }
 
     async fn allocate_slot(&self) -> Result<u8, NetworkError> {
@@ -744,7 +776,11 @@ impl NetworkController {
             }
         };
         debug!(program = %program_alias, ?args, "running helper");
-        let output = Command::new(path)
+        let mut command = Command::new(path);
+        if program_alias == "iptables" {
+            command.arg("-w");
+        }
+        let output = command
             .args(args)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -773,6 +809,9 @@ impl NetworkController {
         // we keep this as a separate helper so the error attribution
         // still surfaces the original program name.
         let mut combined = vec!["netns", "exec", netns, program_alias];
+        if program_alias == "iptables" {
+            combined.push("-w");
+        }
         combined.extend_from_slice(args);
         self.run("ip", &combined).await
     }
@@ -883,13 +922,6 @@ impl NetworkController {
         self.run("iptables", &refs).await
     }
 
-    /// Spawn `ne-dns-filter` inside the workspace netns via
-    /// `ip netns exec`. Returns the resulting PID, which is the PID
-    /// of `ip` (the supervisor's tracked process); the actual
-    /// filter binary lives one fork down. SIGTERM to the tracked
-    /// PID propagates down the process group because we leave it
-    /// in the supervisor's pgrp; the kernel reaps the child when
-    /// the netns goes away regardless.
     /// Spawn the DNS filter inside the workspace netns and (when
     /// an audit log was configured) wire its stdout into a relay
     /// task that signs each decision into the supervisor's audit
@@ -921,7 +953,7 @@ impl NetworkController {
                 Stdio::null()
             })
             .stderr(Stdio::inherit())
-            .kill_on_drop(false)
+            .kill_on_drop(true)
             .spawn()
             .map_err(|source| NetworkError::Spawn {
                 program: "ip netns exec".into(),
@@ -948,7 +980,7 @@ impl NetworkController {
             None
         };
 
-        Ok((pid, relay))
+        Ok((pid, child, relay))
     }
 
     /// Spawn `ne-privacy-router` inside the workspace netns. The
@@ -976,7 +1008,7 @@ impl NetworkController {
                 Stdio::null()
             })
             .stderr(Stdio::inherit())
-            .kill_on_drop(false)
+            .kill_on_drop(true)
             .spawn()
             .map_err(|source| NetworkError::Spawn {
                 program: "ip netns exec (privacy-router)".into(),
@@ -1003,7 +1035,7 @@ impl NetworkController {
             None
         };
 
-        Ok((pid, relay))
+        Ok((pid, child, relay))
     }
 
     /// Install iptables DNAT rules inside the workspace netns that
@@ -1286,13 +1318,13 @@ where
 }
 
 /// What [`NetworkController::spawn_dns_filter`] hands back: the
-/// filter's PID and (when an audit log was configured) the relay
+/// filter's PID, owned child and (when an audit log was configured) the relay
 /// task's join handle so teardown can abort it.
-type DnsFilterSpawn = (u32, Option<std::sync::Arc<JoinHandle<()>>>);
+type DnsFilterSpawn = (u32, Child, Option<std::sync::Arc<JoinHandle<()>>>);
 
 /// What [`NetworkController::spawn_privacy_router`] hands back —
 /// same shape as [`DnsFilterSpawn`].
-type PrivacyRouterSpawn = (u32, Option<std::sync::Arc<JoinHandle<()>>>);
+type PrivacyRouterSpawn = (u32, Child, Option<std::sync::Arc<JoinHandle<()>>>);
 
 /// Read JSON audit lines emitted by an `ne-privacy-router` child
 /// and sign each one into the supervisor's audit chain. Mirrors
@@ -1345,9 +1377,7 @@ where
     }
 }
 
-/// Send `sig` to `pid` using `kill(2)`. Best-effort: if the process
-/// already exited we log and return `Ok(())` because the netns
-/// teardown that follows would have reaped it anyway.
+/// A helper that has already exited can still be waited on.
 fn signal_pid(pid: u32, sig: nix::sys::signal::Signal) -> nix::Result<()> {
     let pid_i32 = i32::try_from(pid).unwrap_or(i32::MAX);
     match nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid_i32), sig) {
@@ -1535,6 +1565,116 @@ mod tests {
         for i in 0..1000 {
             assert!(seen.insert(short_id_for(&format!("wks-{i:08}"))));
         }
+    }
+
+    #[tokio::test]
+    async fn teardown_reaps_helper_that_ignores_termination() {
+        let ctl = NetworkController::new(
+            "/bin/true".into(),
+            "/bin/true".into(),
+            "eth0".into(),
+            None,
+            "1.1.1.1:53".into(),
+            None,
+            None,
+            None,
+        );
+        let mut slot = ctl
+            .setup("helper", &NetworkPolicy::default())
+            .await
+            .unwrap();
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "trap '' TERM; echo ready; exec sleep 30"])
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut ready = BufReader::new(child.stdout.take().unwrap()).lines();
+        assert_eq!(ready.next_line().await.unwrap().as_deref(), Some("ready"));
+        let pid = child.id().unwrap();
+        slot.dns_filter_pid = Some(pid);
+        ctl.inner
+            .helpers
+            .lock()
+            .await
+            .insert((slot.slot, pid), child);
+        ctl.teardown(slot).await.unwrap();
+        assert_eq!(
+            nix::sys::signal::kill(
+                nix::unistd::Pid::from_raw(i32::try_from(pid).unwrap()),
+                None
+            ),
+            Err(nix::errno::Errno::ESRCH)
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_redirect_after_helper_spawn_keeps_network_slot() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let ip = dir.path().join("ip");
+        std::fs::write(
+            &ip,
+            r#"#!/bin/sh
+case "$4" in
+  filter) exec sleep 30 ;;
+  iptables) [ "$5" = "-w" ] || exit 2
+            case "$*" in *DNAT*) exit 1 ;; esac ;;
+esac
+exit 0
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&ip, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let ctl = NetworkController::new(
+            ip,
+            "/bin/true".into(),
+            "eth0".into(),
+            Some("filter".into()),
+            "1.1.1.1:53".into(),
+            None,
+            None,
+            None,
+        );
+        let policy = NetworkPolicy {
+            allow_hostnames: vec!["example.org".into()],
+            ..NetworkPolicy::default()
+        };
+        assert!(matches!(
+            ctl.setup("failed", &policy).await,
+            Err(NetworkError::Command { .. })
+        ));
+        assert_eq!(ctl.allocate_slot().await.unwrap(), 2);
+        assert!(ctl.inner.helpers.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn failed_rule_removal_quarantines_slot() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let helper = dir.path().join("iptables");
+        std::fs::write(
+            &helper,
+            r#"#!/bin/sh
+[ "$1" = "-w" ] && [ "$2" != "-D" ]
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let ctl = NetworkController::new(
+            "/bin/true".into(),
+            helper,
+            "eth0".into(),
+            None,
+            "1.1.1.1:53".into(),
+            None,
+            None,
+            None,
+        );
+        let slot = ctl.setup("first", &NetworkPolicy::default()).await.unwrap();
+        let index = slot.slot;
+        assert!(ctl.teardown(slot).await.is_err());
+        assert_ne!(ctl.allocate_slot().await.unwrap(), index);
     }
 
     #[tokio::test]

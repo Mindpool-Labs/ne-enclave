@@ -38,5 +38,6 @@ pub mod serve;
 pub mod signing;
 pub mod snapshot;
 pub mod stream;
+pub mod subrun;
 pub mod util;
 pub mod workspace;
