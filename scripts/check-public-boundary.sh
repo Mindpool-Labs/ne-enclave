@@ -1,11 +1,15 @@
-#!/bin/sh
+#!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
 #
 # Reject private-repository references and internal delivery terminology from
 # tracked public source. This script intentionally does not scan itself because
 # its built-in test corpus contains forbidden examples.
 
-set -u
+# CI also invokes this file with sh. Use Bash for NUL-delimited Git paths.
+if [ -z "${BASH_VERSION:-}" ]; then
+    exec bash "$0" "$@"
+fi
+set -u -o pipefail
 
 pattern='docs/(superpowers|aegisvm-artifacts)|(prd|arch|standards|spec|design)[[:space:]]*§|prd[[:space:]]*(fr|nfr)-[0-9]+|(^|[^[:alnum:]_])(per[[:space:]]+)?(fr|nfr)-[0-9]+(\.[0-9]+)?|(^|[^[:alnum:]])phase[-_[:space:]]*[0-9]+([^[:alnum:]]|$)|(^|[^[:alnum:]])p[0-9]([^[:alnum:]]|$)|(^|[^[:alnum:]_])spike([^[:alnum:]_]|$)|(^|[^[:alnum:]])bring[-_[:space:]]*ups?([^[:alnum:]]|$)|phase0[-_]spike|research[[:space:]]+note[[:space:]]*§|audit[[:space:]-]*finding[[:space:]-]*(id[[:space:]-]*)?#[[:space:]]*[0-9]+|audit[[:space:]-]*finding[[:space:]-]*(id[[:space:]-]*)?[a-z]+-?[0-9]+|audit[[:space:]]+[a-z][0-9]+(-[a-z]?[0-9]+)?|task[[:space:]-]*[0-9]+|risk[[:space:]]+[a-z]?[0-9]+|[(]r[12][)]|r[12]_single_cvm_direct\.rs|bsl-1\.1|separate[[:space:]]+(private[[:space:]]+)?control[-[:space:]]+plane[[:space:]]+(repository|repo)|typescript[[:space:]]+control[-[:space:]]+plane[[:space:]]+worker|(^|[^[:alnum:]])cp[[:space:]-]+repo([^[:alnum:]]|$)|vitest.*cross[-[:space:]]+repo|cross[-[:space:]]+repo.*vitest|(^|[^[:alnum:]_])wedge([^[:alnum:]_]|$)|neuronedge\.ai|design[[:space:]-]+partners?|joined[[:space:]]+mindpool|premium[[:space:]-]+tier|/users/[^/]+/(development|desktop|documents|downloads)/|commercial/ne-control-plane'
 
@@ -81,9 +85,9 @@ run_self_test() {
     expect_match 'product-site reference' 'https://neuronedge.ai'
     expect_match 'product-domain email' 'security@neuronedge.ai'
     expect_match 'partner-recruitment language' 'We are looking for design partners'
-    expect_match 'acquisition-history language' 'NeuronEdge joined Mindpool'
+    expect_match 'acquisition-history language' 'Example joined Mindpool'
     expect_match 'commercial tier language' 'the v2 premium tier'
-    expect_match 'author-local path' '/Users/example/Development/private-notes.md'
+    expect_match 'author-local path' '/Users/example/''Development/private-notes.md'
     expect_match 'private control-plane path' 'Commercial/ne-control-plane/docs/PRD.md'
 
     # Negative corpus: public terminology and normal English must remain valid.
@@ -96,10 +100,31 @@ run_self_test() {
 
 run_self_test
 
+# Match whole identifiers so package names and encoded data stay valid.
+ids='(^|[^[:alnum:]])(P-?(0[1-9]|1[0-9])|OD-[A-Z0-9-]+|Wave [A-Z][0-9]+|ADR-00[1])([^[:alnum:]]|$)|/(Users|home)/[^/]+/(Development|projects|repos|src)/'
+check_content() {
+    git grep -n -I -iE "$@"
+    status=$?
+    case "$status" in
+        1) return 0 ;;
+        0) echo 'public-boundary check failed' >&2; exit 1 ;;
+        *) exit "$status" ;;
+    esac
+}
+check_content --untracked "$ids" -- .
+# Check staged blobs too, including changes hidden by later working edits.
+git diff --cached --name-only -z --diff-filter=ACMRT |
+    while IFS= read -r -d '' path; do
+        check_content --cached "$ids" -- ":(literal)$path"
+        if [ "$path" != scripts/check-public-boundary.sh ]; then
+            check_content --cached -i "$pattern" -- ":(literal)$path"
+        fi
+    done || exit 1
+
 # Scan all tracked text content. `git grep` reports 1 for no matches and
 # greater than 1 for a scanner error. Preserve scanner errors so the check
 # fails closed rather than passing silently.
-git grep -n -I -i -E "$pattern" -- . ':(exclude)scripts/check-public-boundary.sh'
+git grep --untracked -n -I -i -E "$pattern" -- . ':(exclude)scripts/check-public-boundary.sh'
 content_status=$?
 case "$content_status" in
     0)
@@ -146,6 +171,11 @@ active_paths=$(printf '%s\n%s\n' "$tracked_paths" "$untracked_paths" | while IFS
     fi
 done)
 
+printf '%s\n' "$tracked_paths" "$untracked_paths" | grep -iE "$ids"
+case $? in
+    1) : ;;
+    *) exit 1 ;;
+esac
 printf '%s\n' "$active_paths" | grep -E -i "$pattern"
 path_status=$?
 case "$path_status" in

@@ -120,6 +120,7 @@ impl Status {
 
 #[derive(Debug)]
 struct Entry {
+    channel: crate::mcp_channel::McpChannel,
     tenant: String,
     root: String,
     workspace: String,
@@ -132,6 +133,7 @@ impl Entry {
     fn end(&self, reason: SubRunError) {
         self.status.send_if_modified(|s| {
             if matches!(s, Status::Active(..)) {
+                self.channel.revoke();
                 *s = Status::Terminating(reason);
                 true
             } else {
@@ -262,10 +264,12 @@ impl SubRunRegistry {
                 .map(|e| &e.root_slot),
             16,
         )?;
+        let channel = crate::mcp_channel::McpChannel::for_grant(key.1.grant_id.clone());
         let (status, rx) = watch::channel(Status::Active(until, wall));
         entries.insert(
             key.clone(),
             Entry {
+                channel: channel.clone(),
                 tenant: grant.tenant_id,
                 root: grant.root_grant_id,
                 workspace,
@@ -275,6 +279,7 @@ impl SubRunRegistry {
             },
         );
         let run = SubRun {
+            channel,
             registry: self.clone(),
             key,
             writers: Arc::new(Semaphore::new(MAX_WAITERS + 1)),
@@ -342,6 +347,7 @@ impl Drop for Frame<'_> {
 /// A generation-specific capability. Clones share the same FIFO writer.
 #[derive(Clone, Debug)]
 pub struct SubRun {
+    channel: crate::mcp_channel::McpChannel,
     registry: SubRunRegistry,
     key: Key,
     writers: Arc<Semaphore>,
@@ -350,6 +356,11 @@ pub struct SubRun {
 }
 
 impl SubRun {
+    /// Channel for this grant registration only.
+    pub fn mcp_channel(&self) -> &crate::mcp_channel::McpChannel {
+        &self.channel
+    }
+
     // Only this registration's sender can publish Active. It must publish
     // confirmation before releasing the lock for another use of the key.
     fn active<T>(

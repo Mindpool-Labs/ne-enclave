@@ -11,6 +11,7 @@ members = [
   "crates/ne-attestation",
   "crates/ne-seal",
   "crates/ne-supervisor",
+  "crates/ne-mcp-gateway",
   "crates/ne-guest-agent",
   "crates/ne-browser-guest",
   "crates/ne-image",

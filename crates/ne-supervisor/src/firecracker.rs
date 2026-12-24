@@ -167,6 +167,8 @@ pub struct Instance {
     /// compare this token before mutating the entry — the workspace-id
     /// string alone is ABA-prone. NOT the PID (PIDs recycle).
     pub boot_id: String,
+    /// Host-only transport lease.
+    pub mcp_channel: crate::mcp_channel::McpChannel,
     /// Handle to the jailer process (the actual Firecracker is a
     /// child of jailer, but jailer execs into it, so this PID is
     /// effectively Firecracker's).
@@ -313,6 +315,7 @@ struct JailedFirecracker {
 /// (snapshot load). Returns the live child + resolved host paths.
 async fn spawn_jailed_firecracker(
     cfg: &mut LaunchConfig,
+    channel: &crate::mcp_channel::McpChannel,
     check_lease: impl FnOnce() -> Result<(), LaunchError> + Send,
 ) -> Result<JailedFirecracker, LaunchError> {
     // S2-F1 (Critical) backstop: validate the id BEFORE it is joined into any
@@ -368,6 +371,11 @@ async fn spawn_jailed_firecracker(
         //   - Guest → host connection: Firecracker forwards to
         //     `{vsock_host_socket}_<host_port>` (host must listen there).
         let vsock_host_socket = jailer_chroot.join("vsock.sock");
+        if cfg.guest_vsock_cid != 0 {
+            channel
+                .attach(&jailer_chroot, cfg.jailer_uid, cfg.jailer_gid)
+                .await?;
+        }
 
         // The API socket lives at /run/firecracker.socket inside the
         // chroot per jailer convention; host path is chroot + that.
@@ -456,11 +464,12 @@ async fn spawn_jailed_firecracker(
 /// Launch one workspace. On error all partial host state is cleaned
 /// up (chroot directory, jailer process if it spawned).
 pub async fn launch(cfg: LaunchConfig) -> Result<Instance, LaunchError> {
-    launch_checked(cfg, || Ok(())).await
+    launch_checked(cfg, crate::mcp_channel::McpChannel::fresh(), || Ok(())).await
 }
 
 pub(crate) async fn launch_checked(
     mut cfg: LaunchConfig,
+    mcp_channel: crate::mcp_channel::McpChannel,
     check_lease: impl Fn() -> Result<(), LaunchError> + Send + Sync,
 ) -> Result<Instance, LaunchError> {
     if !is_valid_jailer_id(&cfg.workspace_id) {
@@ -470,7 +479,7 @@ pub(crate) async fn launch_checked(
     let kernel_sha256 = kernel_sha256.to_owned();
     let rootfs_sha256 = rootfs_sha256.to_owned();
     check_lease()?;
-    let mut jailed = spawn_jailed_firecracker(&mut cfg, &check_lease).await?;
+    let mut jailed = spawn_jailed_firecracker(&mut cfg, &mcp_channel, &check_lease).await?;
 
     // Configure the microVM. The order here matters: machine-config
     // sets vCPU/memory budgets, boot-source loads the kernel, drives
@@ -580,6 +589,7 @@ pub(crate) async fn launch_checked(
 
     Ok(Instance {
         workspace_id: cfg.workspace_id,
+        mcp_channel,
         boot_id: ulid::Ulid::new().to_string(),
         child: jailed.child,
         firecracker_pid: jailed.firecracker_pid,
@@ -802,6 +812,9 @@ pub async fn terminate(mut instance: Instance, grace: Duration) -> Result<(), Te
     let pid = Pid::from_raw(i32::try_from(instance.firecracker_pid).unwrap_or(i32::MAX));
     debug!(workspace_id = %instance.workspace_id, pid = %pid, "sending SIGTERM");
     let _ = kill(pid, Signal::SIGTERM);
+    instance.mcp_channel.revoke();
+    let channel = instance.mcp_channel.clone();
+    tokio::spawn(async move { channel.retire().await });
 
     #[cfg(test)]
     let injected = INJECT_CHILD_CONTROL_FAILURES
@@ -1408,6 +1421,7 @@ mod tests {
         let pid = child.id().expect("child pid");
         let instance = Instance {
             workspace_id: "termination-owner".to_string(),
+            mcp_channel: crate::mcp_channel::McpChannel::fresh(),
             boot_id: "boot".to_string(),
             child,
             firecracker_pid: pid,
@@ -1456,6 +1470,7 @@ mod tests {
         let other_pid = other_child.id().expect("child pid");
         let other = Instance {
             workspace_id: "other-termination-owner".to_string(),
+            mcp_channel: crate::mcp_channel::McpChannel::fresh(),
             boot_id: "other-boot".to_string(),
             child: other_child,
             firecracker_pid: other_pid,
@@ -1485,6 +1500,7 @@ mod tests {
         let target_pid = target_child.id().expect("child pid");
         let target = Instance {
             workspace_id: "target-termination-owner".to_string(),
+            mcp_channel: crate::mcp_channel::McpChannel::fresh(),
             boot_id: "target-boot".to_string(),
             child: target_child,
             firecracker_pid: target_pid,
@@ -1951,7 +1967,8 @@ pub async fn restore(mut cfg: RestoreLaunchConfig) -> Result<Instance, LaunchErr
     let kernel_sha256 = kernel_sha256.to_owned();
     let rootfs_sha256 = rootfs_sha256.to_owned();
     // Boot the jailed FC (stages rootfs+kernel, waits for api socket).
-    let jailed = spawn_jailed_firecracker(&mut cfg.launch, || Ok(())).await?;
+    let mcp_channel = crate::mcp_channel::McpChannel::fresh();
+    let jailed = spawn_jailed_firecracker(&mut cfg.launch, &mcp_channel, || Ok(())).await?;
 
     // Stage the snapshot mem/vmstate into the chroot and issue the load.
     // Capture the first error rather than `?`-ing out: restore copies a
@@ -2010,6 +2027,7 @@ pub async fn restore(mut cfg: RestoreLaunchConfig) -> Result<Instance, LaunchErr
             info!(workspace_id = %cfg.launch.workspace_id, "snapshot load sent — VM resumed");
             Ok(Instance {
                 workspace_id: cfg.launch.workspace_id,
+                mcp_channel,
                 boot_id: ulid::Ulid::new().to_string(),
                 child: jailed.child,
                 firecracker_pid: jailed.firecracker_pid,

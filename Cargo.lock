@@ -2072,6 +2072,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "ne-mcp-gateway"
+version = "0.3.0"
+dependencies = [
+ "httparse",
+ "nix 0.29.0",
+ "rustix",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-vsock",
+]
+
+[[package]]
 name = "ne-privacy-router"
 version = "0.3.0"
 dependencies = [

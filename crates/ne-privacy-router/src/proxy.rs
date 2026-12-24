@@ -316,7 +316,7 @@ impl ProxyState {
         self
     }
 
-    /// Attach the Wave E1 browser egress gate runtime (enforces HTTPS-only, protocol-upgrade
+    /// Attach the browser egress gate runtime (enforces HTTPS-only, protocol-upgrade
     /// ban, closed read-route schemas, and exact held-request capture-then-approve mutations).
     #[must_use]
     pub fn with_browser_runtime(mut self, runtime: Arc<BrowserProxyRuntime>) -> Self {

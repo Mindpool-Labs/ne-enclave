@@ -439,6 +439,7 @@ mod tests {
         let pid = child.id().expect("child pid");
         (
             Instance {
+                mcp_channel: crate::mcp_channel::McpChannel::fresh(),
                 workspace_id: id.to_string(),
                 boot_id: "boot".to_string(),
                 child,
@@ -619,6 +620,7 @@ mod tests {
             .expect("child");
         let firecracker_pid = child.id().expect("child pid");
         let instance = Instance {
+            mcp_channel: crate::mcp_channel::McpChannel::fresh(),
             workspace_id: "pool-test".to_string(),
             boot_id: "boot".to_string(),
             child,
@@ -696,6 +698,7 @@ mod tests {
         let rejected = pool
             .complete_provision(
                 Instance {
+                    mcp_channel: crate::mcp_channel::McpChannel::fresh(),
                     workspace_id: "rejected-failure".to_string(),
                     boot_id: "boot".to_string(),
                     child,

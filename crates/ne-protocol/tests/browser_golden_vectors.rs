@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Mindpool, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Cross-repository golden test vectors for Wave E1 browser tool contracts,
+//! Cross-repository golden test vectors for browser tool contracts,
 //! canonical path normalization, versioned V1 held-request mutation commitments,
 //! and V2 viewport relay framing.
 //!
