@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Live runtime coordinator and Unix-domain control socket (`/run/ne-router/<ws>/ctrl.sock`)
-//! for the Wave E1 browser egress gate inside `ne-privacy-router`.
+//! for the browser egress gate inside `ne-privacy-router`.
 //!
 //! `task-runtime` (running as `uid: ne-runtime`) connects over the `0o700`-directory,
 //! `SO_PEERCRED`-authenticated UDS to register typed mutation intents, inspect proxy-derived

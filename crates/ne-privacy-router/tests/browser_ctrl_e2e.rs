@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Integration tests for `BrowserControlServer`, `BrowserProxyRuntime`, and `ProxyState`
-//! Wave E1 browser egress wiring.
+//! Browser egress wiring.
 
 #![allow(clippy::expect_used)]
 
@@ -95,7 +95,7 @@ async fn proxy_browser_runtime_rejects_cleartext_and_disallowed_connect_origins(
             .with_browser_runtime(runtime),
     );
 
-    // 1. Cleartext HTTP is rejected fail-closed (https:// only per OD-E1-7).
+    // 1. Cleartext HTTP is rejected fail-closed (HTTPS only).
     let cleartext_req = Request::builder()
         .method(Method::GET)
         .uri("/tickets?status=open")

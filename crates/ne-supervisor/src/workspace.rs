@@ -2079,7 +2079,10 @@ impl WorkspaceManager {
         };
 
         let lease = delegated.as_ref().map(|(run, _)| *run);
-        match crate::firecracker::launch_checked(cfg, || {
+        let channel = lease.map_or_else(crate::mcp_channel::McpChannel::fresh, |r| {
+            r.mcp_channel().clone()
+        });
+        match crate::firecracker::launch_checked(cfg, channel, || {
             if let Some(run) = lease {
                 run.deadline().map_err(|error| {
                     crate::firecracker::LaunchError::Io(std::io::Error::other(error))
@@ -5274,6 +5277,7 @@ mod tests {
         (
             crate::firecracker::Instance {
                 workspace_id: "pending-cancel".to_string(),
+                mcp_channel: crate::mcp_channel::McpChannel::fresh(),
                 boot_id: "boot".to_string(),
                 child,
                 firecracker_pid: pid,
@@ -5773,6 +5777,7 @@ mod tests {
         let pid = child.id().unwrap_or(0);
         let instance = crate::firecracker::Instance {
             workspace_id: ws_id.to_string(),
+            mcp_channel: crate::mcp_channel::McpChannel::fresh(),
             boot_id: boot_id.to_string(),
             child,
             firecracker_pid: pid,
@@ -6135,6 +6140,7 @@ mod tests {
                 .expect("spawn harmless child");
             let instance = crate::firecracker::Instance {
                 workspace_id: id.clone(),
+                mcp_channel: crate::mcp_channel::McpChannel::fresh(),
                 boot_id: ulid::Ulid::new().to_string(),
                 child,
                 firecracker_pid: 1,

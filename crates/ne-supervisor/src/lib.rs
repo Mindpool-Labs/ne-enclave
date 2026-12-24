@@ -28,6 +28,7 @@ pub mod firecracker;
 // spawn/SSH surface is cfg-gated inside the module.
 pub mod image;
 pub mod ipc;
+pub mod mcp_channel;
 #[cfg(target_os = "linux")]
 pub mod network;
 pub mod openshell;
