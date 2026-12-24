@@ -93,6 +93,7 @@ pkcs8 = { version = "=0.11.0-rc.11", optional = true }
 pkcs1 = { version = "=0.8.0-rc.4", optional = true }
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 tempfile = { workspace = true }
 # Enable our own `test-support` feature so `tests/fc_api_timeout.rs` can call
 # the `api_put` test-hook (see the `test-support` feature comment above).

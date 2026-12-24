@@ -136,6 +136,34 @@ struct PendingFirecracker {
     network_cleanup: Option<PendingNetworkCleanup>,
 }
 
+/// A failed launch may still own a live child. Keep that outcome
+/// distinct from rejection before spawn or a successfully reaped boot.
+#[cfg(target_os = "linux")]
+enum DelegatedBoot {
+    Empty,
+    Guest(Box<PendingFirecracker>),
+    Unconfirmed,
+}
+
+#[cfg(target_os = "linux")]
+impl DelegatedBoot {
+    fn failed(error: &crate::firecracker::LaunchError) -> Self {
+        if matches!(error, crate::firecracker::LaunchError::TerminationFailed(_)) {
+            Self::Unconfirmed
+        } else {
+            Self::Empty
+        }
+    }
+
+    async fn stop(self) -> Result<(), ()> {
+        match self {
+            Self::Empty => Ok(()),
+            Self::Guest(owner) => owner.stop().await,
+            Self::Unconfirmed => Err(()),
+        }
+    }
+}
+
 /// Capacity ownership follows a launched instance from admission through the
 /// final registry handoff. A failed promotion remains Reserved until teardown.
 #[cfg(target_os = "linux")]
@@ -184,11 +212,12 @@ struct PendingNetworkCleanupProbe {
 
 #[cfg(target_os = "linux")]
 impl PendingNetworkCleanup {
-    async fn teardown(self) {
+    async fn teardown(self) -> Result<(), ()> {
         match self {
             Self::Controller(cleanup) => {
                 if let Err(error) = cleanup.controller.teardown(cleanup.slot).await {
                     warn!(%error, "pending workspace network teardown failed");
+                    return Err(());
                 }
             }
             #[cfg(test)]
@@ -210,6 +239,7 @@ impl PendingNetworkCleanup {
                     .store(1, std::sync::atomic::Ordering::Release);
             }
         }
+        Ok(())
     }
 }
 
@@ -282,24 +312,38 @@ impl PendingFirecracker {
         })))
     }
 
-    async fn teardown(mut self) {
+    async fn teardown(self) {
+        let _ = self.stop().await;
+    }
+
+    async fn finish_network(
+        owner: Option<PendingCapacityOwner>,
+        cleanup: Option<PendingNetworkCleanup>,
+    ) -> Result<(), ()> {
+        if let Some(cleanup) = cleanup
+            && cleanup.teardown().await.is_err()
+        {
+            std::mem::forget(owner);
+            return Err(());
+        }
+        drop(owner);
+        Ok(())
+    }
+
+    async fn stop(mut self) -> Result<(), ()> {
         let Some(instance) = self.instance.take() else {
-            return;
+            return Err(());
         };
         let owner = self.capacity_owner.take();
         let network_cleanup = self.network_cleanup.take();
         match crate::firecracker::terminate(instance, Duration::from_secs(5)).await {
-            Ok(()) => {
-                if let Some(network_cleanup) = network_cleanup {
-                    network_cleanup.teardown().await;
-                }
-                drop(owner);
-            }
+            Ok(()) => Self::finish_network(owner, network_cleanup).await,
             Err(error) => {
                 if let Some(owner) = &owner {
                     owner.fail_closed();
                 }
                 std::mem::forget((error, owner, network_cleanup));
+                Err(())
             }
         }
     }
@@ -321,10 +365,7 @@ impl Drop for PendingFirecracker {
                 Ok(permit) => LifecycleTasks::spawn_started_cleanup(permit, handle, async move {
                     match crate::firecracker::terminate(instance, Duration::from_secs(5)).await {
                         Ok(()) => {
-                            if let Some(network_cleanup) = network_cleanup {
-                                network_cleanup.teardown().await;
-                            }
-                            drop(owner);
+                            let _ = Self::finish_network(Some(owner), network_cleanup).await;
                         }
                         Err(error) => {
                             owner.fail_closed();
@@ -350,10 +391,7 @@ impl Drop for PendingFirecracker {
                     let _permit = permit;
                     match crate::firecracker::terminate(instance, Duration::from_secs(5)).await {
                         Ok(()) => {
-                            if let Some(network_cleanup) = network_cleanup {
-                                network_cleanup.teardown().await;
-                            }
-                            drop(owner);
+                            let _ = Self::finish_network(Some(owner), network_cleanup).await;
                         }
                         Err(error) => {
                             owner.fail_closed();
@@ -595,6 +633,8 @@ pub struct WorkspaceManager {
     /// Tracks accepted lifecycle work independently from IPC request waiters.
     lifecycle_tasks: Arc<LifecycleTasks>,
     #[cfg(target_os = "linux")]
+    subruns: crate::subrun::SubRunRegistry,
+    #[cfg(target_os = "linux")]
     instances: Mutex<HashMap<String, WorkspaceExec>>,
     #[cfg(target_os = "linux")]
     pool: Option<Arc<crate::pool::WarmPool>>,
@@ -688,6 +728,8 @@ impl WorkspaceManager {
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) fn close_lifecycle(&self) {
         self.lifecycle_tasks.close();
+        #[cfg(target_os = "linux")]
+        self.subruns.shutdown();
         #[cfg(target_os = "linux")]
         self.kick_refill();
     }
@@ -1575,6 +1617,7 @@ impl WorkspaceManager {
             max_workspace_mem_mib,
             capacity: Arc::new(CapacityLedger::new(max_workspaces)),
             lifecycle_tasks,
+            subruns: crate::subrun::SubRunRegistry::default(),
             instances: Mutex::new(HashMap::new()),
             pool,
             refill_tx,
@@ -1684,17 +1727,133 @@ impl WorkspaceManager {
         }
     }
 
+    /// Cold-boot a dedicated Firecracker guest. Only the returned lease
+    /// can write to its guest channel. Boot time counts against the lease.
+    pub async fn create_subrun(
+        self: &Arc<Self>,
+        req: CreateWorkspaceRequest,
+        grant: crate::subrun::SubRunGrant,
+        remaining: Duration,
+        guest_port: u32,
+    ) -> Result<
+        (
+            crate::subrun::SubRun,
+            impl tokio::io::AsyncRead + Unpin + use<>,
+        ),
+        crate::subrun::SubRunError,
+    > {
+        use crate::subrun::SubRunError;
+        if req.guest_vsock_cid == 0
+            || req.tier.is_some()
+            || self.execution_profile() != ne_protocol::profile::ExecutionProfile::Standard
+        {
+            return Err(SubRunError::Unavailable);
+        }
+        let unavailable = |_| SubRunError::Unavailable;
+        let permit = self.lifecycle_tasks.begin(false).map_err(unavailable)?;
+        let (tx, rx) = tokio::sync::oneshot::channel::<DelegatedBoot>();
+        let run = self.subruns.admit(
+            grant,
+            req.workspace_id.clone(),
+            remaining,
+            None,
+            async move {
+                let _permit = permit;
+                rx.await.map_err(|_| ())?.stop().await
+            },
+        )?;
+        let Ok(boot_permit) = self.lifecycle_tasks.begin(false) else {
+            run.cancel_boot();
+            let _ = tx.send(DelegatedBoot::Empty);
+            return Err(SubRunError::Unavailable);
+        };
+        // The tracked boot must hand ownership to the stop task even if
+        // the request waiter disappears or revocation wins during launch.
+        let manager = Arc::clone(self);
+        let lease = run.clone();
+        let boot = tokio::spawn(async move {
+            let _permit = boot_permit;
+            let mut pending = DelegatedBoot::Empty;
+            let response = Box::pin(manager.create_inner(req, Some((&lease, &mut pending)))).await;
+            let result = match &mut pending {
+                DelegatedBoot::Guest(owner) => owner
+                    .register(WorkspaceState::Running)
+                    .map_err(|_| SubRunError::Unavailable)
+                    .and_then(|()| {
+                        owner
+                            .instance()
+                            .map(|vm| vm.vsock_host_socket.clone())
+                            .ok_or(SubRunError::Unavailable)
+                    }),
+                DelegatedBoot::Empty | DelegatedBoot::Unconfirmed => {
+                    warn!(?response, "delegated workspace launch failed");
+                    Err(SubRunError::Unavailable)
+                }
+            };
+            let _ = tx.send(pending);
+            result
+        });
+        let connected = async {
+            let uds = boot.await.map_err(|_| SubRunError::Unavailable)??;
+            // Firecracker can accept connections before the guest listens.
+            loop {
+                let deadline = run.deadline()?;
+                match tokio::time::timeout_at(
+                    deadline,
+                    crate::stream::vsock_connect(
+                        &uds,
+                        guest_port,
+                        crate::stream::VSOCK_HANDSHAKE_TIMEOUT,
+                    ),
+                )
+                .await
+                {
+                    Ok(Ok(conn)) => {
+                        run.bind(conn.writer).await?;
+                        return Ok(conn.reader);
+                    }
+                    Ok(Err(_)) => tokio::time::sleep(Duration::from_millis(50)).await,
+                    Err(_) => return Err(SubRunError::Expired),
+                }
+            }
+        }
+        .await;
+        match connected {
+            Ok(reader) => Ok((run, reader)),
+            Err(error) => {
+                run.cancel_boot();
+                Err(error)
+            }
+        }
+    }
+
+    /// Revoke the listed delegated grants across active and booting guests.
+    pub fn revoke_subrun_grants(&self, tenant: &str, grants: &[&str]) {
+        self.subruns.revoke_grants(tenant, grants);
+    }
+
+    /// Revoke all delegated guests under one root grant.
+    pub fn revoke_subrun_root(&self, tenant: &str, root: &str) {
+        self.subruns.revoke_root(tenant, root);
+    }
+
     /// Launch a new workspace under the selected execution profile and
     /// register it under the caller-supplied `workspace_id`.
     pub async fn create(self: &Arc<Self>, req: CreateWorkspaceRequest) -> SupervisorResponse {
         let manager = Arc::clone(self);
         Box::pin(
-            self.run_tracked_lifecycle(async move { Box::pin(manager.create_inner(req)).await }),
+            self.run_tracked_lifecycle(
+                async move { Box::pin(manager.create_inner(req, None)).await },
+            ),
         )
         .await
     }
 
-    async fn create_inner(&self, req: CreateWorkspaceRequest) -> SupervisorResponse {
+    async fn create_inner(
+        &self,
+        req: CreateWorkspaceRequest,
+        mut delegated: Option<(&crate::subrun::SubRun, &mut DelegatedBoot)>,
+    ) -> SupervisorResponse {
         let confidential = matches!(
             self.cfg.execution_profile,
             ne_protocol::profile::ExecutionProfile::ConfidentialAzure
@@ -1850,6 +2009,18 @@ impl WorkspaceManager {
                         Some(slot)
                     }
                     Err(e) => {
+                        // Helper errors occur after slot allocation. Partial
+                        // setup may have installed rules that still need removal.
+                        if matches!(
+                            e,
+                            crate::network::NetworkError::Command { .. }
+                                | crate::network::NetworkError::Spawn { .. }
+                        ) {
+                            if let Some((_, owner)) = delegated {
+                                *owner = DelegatedBoot::Unconfirmed;
+                            }
+                            std::mem::forget(capacity_reservation);
+                        }
                         warn!(workspace_id = %req.workspace_id, error = %e, "network setup failed");
                         self.audit_emit(
                             EventType::CommandFailed,
@@ -1907,7 +2078,17 @@ impl WorkspaceManager {
             network: network_attachment,
         };
 
-        match crate::firecracker::launch(cfg).await {
+        let lease = delegated.as_ref().map(|(run, _)| *run);
+        match crate::firecracker::launch_checked(cfg, || {
+            if let Some(run) = lease {
+                run.deadline().map_err(|error| {
+                    crate::firecracker::LaunchError::Io(std::io::Error::other(error))
+                })?;
+            }
+            Ok(())
+        })
+        .await
+        {
             Ok(mut instance) => {
                 instance.network_slot = network_slot;
                 let pending_network_cleanup = instance
@@ -1966,6 +2147,12 @@ impl WorkspaceManager {
                     }),
                 )
                 .await;
+                // Delegated boots stay private. Never publish their sockets
+                // through ordinary workspace lookup or register ingress.
+                if let Some((_, owner)) = delegated {
+                    *owner = DelegatedBoot::Guest(Box::new(pending));
+                    return SupervisorResponse::WorkspaceCreated(resp);
+                }
                 // Capture ingress registration inputs before `instance` and
                 // `req` are consumed. The slot now lives on `instance`
                 // (moved above), so read its guest IP from there.
@@ -1994,12 +2181,27 @@ impl WorkspaceManager {
             }
             Err(e) => {
                 warn!(workspace_id = %req.workspace_id, error = %e, "workspace launch failed");
+                if matches!(DelegatedBoot::failed(&e), DelegatedBoot::Unconfirmed) {
+                    if let Some((_, owner)) = delegated.take() {
+                        *owner = DelegatedBoot::Unconfirmed;
+                    }
+                    capacity_reservation.fail_closed();
+                    std::mem::forget((capacity_reservation, network_slot));
+                    return SupervisorResponse::Error {
+                        kind: SupervisorErrorKind::LaunchFailed,
+                        message: e.to_string(),
+                    };
+                }
                 // Reclaim the netns we provisioned before the launch
                 // failure to avoid leaking link-local slots.
                 if let (Some(slot), Some(controller)) = (network_slot, &self.cfg.network)
                     && let Err(te) = controller.teardown(slot).await
                 {
                     warn!(error = %te, "post-failure network teardown failed");
+                    if let Some((_, owner)) = delegated {
+                        *owner = DelegatedBoot::Unconfirmed;
+                    }
+                    std::mem::forget(capacity_reservation);
                 }
                 self.audit_emit(
                     EventType::CommandFailed,
@@ -2813,13 +3015,11 @@ impl WorkspaceManager {
         // separate (OpenShell sandbox); the standard tier reaps the
         // Firecracker process + reclaims its network slot.
         let grace = Duration::from_millis(u64::from(req.grace_period_ms));
-        #[cfg(feature = "confidential-cvm")]
-        let (network_slot, firecracker_result) = match exec {
+        let (network_slot, capacity_owner) = match exec {
+            #[cfg(feature = "confidential-cvm")]
             WorkspaceExec::OpenShell(workspace) => {
                 workspace.sandbox.terminate(grace).await;
-                // OpenShell sandboxes don't carry a NetworkSlot today (the
-                // sandbox's own netns is managed by the spawned binary).
-                (None, Ok(()))
+                (None, None)
             }
             WorkspaceExec::Firecracker(instance) => {
                 let FirecrackerWorkspace {
@@ -2827,55 +3027,19 @@ impl WorkspaceManager {
                     capacity_guard,
                 } = *instance;
                 let slot = instance.network_slot.clone();
-                let r: Result<(), crate::firecracker::TerminateError> =
-                    match crate::firecracker::terminate(*instance, grace).await {
-                        Ok(()) => Ok(()),
-                        Err(error) => {
-                            capacity_guard.fail_closed();
-                            let network = slot.clone().zip(self.cfg.network.clone());
-                            std::mem::forget((error, capacity_guard, network));
-                            return SupervisorResponse::Error {
-                                kind: SupervisorErrorKind::Internal,
-                                message: "workspace termination could not confirm process exit"
-                                    .to_string(),
-                            };
-                        }
+                if let Err(error) = crate::firecracker::terminate(*instance, grace).await {
+                    capacity_guard.fail_closed();
+                    std::mem::forget((error, capacity_guard, slot));
+                    return SupervisorResponse::Error {
+                        kind: SupervisorErrorKind::Internal,
+                        message: "workspace termination could not confirm process exit".into(),
                     };
-                (slot, r)
-            }
-        };
-        #[cfg(not(feature = "confidential-cvm"))]
-        let (network_slot, firecracker_result) = match exec {
-            WorkspaceExec::Firecracker(instance) => {
-                let FirecrackerWorkspace {
-                    instance,
-                    capacity_guard,
-                } = *instance;
-                let slot = instance.network_slot.clone();
-                let r: Result<(), crate::firecracker::TerminateError> =
-                    match crate::firecracker::terminate(*instance, grace).await {
-                        Ok(()) => Ok(()),
-                        Err(error) => {
-                            capacity_guard.fail_closed();
-                            let network = slot.clone().zip(self.cfg.network.clone());
-                            std::mem::forget((error, capacity_guard, network));
-                            return SupervisorResponse::Error {
-                                kind: SupervisorErrorKind::Internal,
-                                message: "workspace termination could not confirm process exit"
-                                    .to_string(),
-                            };
-                        }
-                    };
-                (slot, r)
+                }
+                (slot, Some(capacity_guard))
             }
         };
 
-        // Reclaim network resources regardless of how firecracker
-        // teardown went — leaking netns / NAT rules across a single
-        // failed teardown would burn slots quickly. Emit the
-        // NetworkTeardown audit event whether reclamation succeeded
-        // or not; downstream operators can correlate a "teardown
-        // emitted but slot still present" signal with a leak.
+        let mut teardown_result = Ok(());
         if let (Some(slot), Some(controller)) = (network_slot, &self.cfg.network) {
             let teardown_outcome = controller.teardown(slot.clone()).await;
             let teardown_ok = teardown_outcome.is_ok();
@@ -2894,8 +3058,8 @@ impl WorkspaceManager {
             )
             .await;
             if let Err(e) = teardown_outcome {
-                warn!(workspace_id = %req.workspace_id, error = %e,
-                      "network teardown failed (resources may have leaked)");
+                std::mem::forget(capacity_owner);
+                teardown_result = Err(e);
             }
         }
 
@@ -2910,7 +3074,7 @@ impl WorkspaceManager {
             .await
             .remove(&req.workspace_id);
 
-        match firecracker_result {
+        match teardown_result {
             Ok(()) => {
                 info!(workspace_id = %req.workspace_id, "workspace terminated");
                 self.audit_emit(
@@ -3705,7 +3869,7 @@ impl WorkspaceManager {
                     } = *instance;
                     let network_slot = instance.network_slot.clone();
                     match crate::firecracker::terminate(*instance, Duration::from_secs(5)).await {
-                        Ok(()) => drop(capacity_guard),
+                        Ok(()) => {}
                         Err(error) => {
                             capacity_guard.fail_closed();
                             let network = network_slot.clone().zip(self.cfg.network.clone());
@@ -3720,8 +3884,11 @@ impl WorkspaceManager {
                     if let (Some(slot), Some(controller)) = (network_slot, &self.cfg.network)
                         && let Err(e) = controller.teardown(slot).await
                     {
-                        warn!(workspace_id, error = %e,
-                              "boot-race loser network teardown failed (resources may have leaked)");
+                        std::mem::forget(capacity_guard);
+                        return Err(SupervisorResponse::Error {
+                            kind: SupervisorErrorKind::Internal,
+                            message: e.to_string(),
+                        });
                     }
                 }
                 #[cfg(feature = "confidential-cvm")]
@@ -5243,6 +5410,104 @@ mod tests {
         assert_eq!(capacity.revision, 2);
         assert_eq!(capacity.registered_workspaces, 0);
         assert_eq!(capacity.resident_workspaces, 0);
+    }
+
+    #[tokio::test]
+    async fn unconfirmed_launch_failure_retains_delegated_slot() {
+        use crate::subrun::{SubRunError, SubRunGrant, SubRunKey, SubRunState};
+        let manager = test_manager_with_limits(1, 32768).await;
+        let grant = SubRunGrant {
+            tenant_id: "tenant".into(),
+            root_grant_id: "root".into(),
+            key: SubRunKey {
+                task_id: "task".into(),
+                run_epoch: 1,
+                grant_id: "child".into(),
+            },
+        };
+        let failure = crate::firecracker::LaunchError::TerminationFailed("unreaped".into());
+        let boot = super::DelegatedBoot::failed(&failure);
+        let run = manager
+            .subruns
+            .admit(
+                grant.clone(),
+                "guest".into(),
+                Duration::from_secs(15),
+                None,
+                boot.stop(),
+            )
+            .expect("admit");
+        run.cancel_boot();
+        assert_eq!(run.teardown_ack().await, Err(SubRunError::StopFailed));
+        assert_eq!(run.state(), SubRunState::Terminating);
+        assert_eq!(
+            manager
+                .subruns
+                .admit(
+                    grant,
+                    "other".into(),
+                    Duration::from_secs(15),
+                    None,
+                    async { Ok(()) }
+                )
+                .err(),
+            Some(SubRunError::Duplicate)
+        );
+    }
+
+    #[tokio::test]
+    async fn delegated_shutdown_reaps_private_guest_before_ack() {
+        use crate::subrun::{SubRunGrant, SubRunKey};
+        let temp = tempfile::tempdir().expect("tempdir");
+        let manager = test_manager_with_limits(1, 32768).await;
+        let (instance, pid) = pending_test_instance(&temp);
+        let id = instance.workspace_id.clone();
+        let capacity = manager
+            .capacity
+            .reserve_workspace(&id, 1_000, 1_024)
+            .expect("reservation")
+            .register(WorkspaceState::Running)
+            .expect("registration");
+        let pending = super::PendingFirecracker::registered(
+            instance,
+            capacity,
+            Arc::clone(&manager.lifecycle_tasks),
+            None,
+        );
+        let run = manager
+            .subruns
+            .admit(
+                SubRunGrant {
+                    tenant_id: "tenant".into(),
+                    root_grant_id: "root".into(),
+                    key: SubRunKey {
+                        task_id: "task".into(),
+                        run_epoch: 1,
+                        grant_id: "child".into(),
+                    },
+                },
+                id.clone(),
+                Duration::from_secs(15),
+                None,
+                pending.stop(),
+            )
+            .expect("admit");
+        assert!(manager.guest_vsock_target(&id).await.is_err());
+        assert!(manager.reserve_workspace_capacity(&id, 1, 1).is_err());
+        manager.close_lifecycle();
+        assert_eq!(
+            run.teardown_ack().await.expect("confirmed").workspace_id,
+            id
+        );
+        assert!(!temp.path().join("jailer").exists());
+        assert!(matches!(
+            nix::sys::signal::kill(
+                nix::unistd::Pid::from_raw(i32::try_from(pid).expect("pid")),
+                None
+            ),
+            Err(nix::errno::Errno::ESRCH)
+        ));
+        assert!(manager.reserve_workspace_capacity(&id, 1, 1).is_ok());
     }
 
     #[tokio::test]
