@@ -313,7 +313,7 @@ struct JailedFirecracker {
 /// (snapshot load). Returns the live child + resolved host paths.
 async fn spawn_jailed_firecracker(
     cfg: &mut LaunchConfig,
-    check_lease: impl FnOnce() -> Result<(), LaunchError>,
+    check_lease: impl FnOnce() -> Result<(), LaunchError> + Send,
 ) -> Result<JailedFirecracker, LaunchError> {
     // S2-F1 (Critical) backstop: validate the id BEFORE it is joined into any
     // host path or passed to the jailer. `launch()` also checks this, but
@@ -461,7 +461,7 @@ pub async fn launch(cfg: LaunchConfig) -> Result<Instance, LaunchError> {
 
 pub(crate) async fn launch_checked(
     mut cfg: LaunchConfig,
-    check_lease: impl Fn() -> Result<(), LaunchError>,
+    check_lease: impl Fn() -> Result<(), LaunchError> + Send + Sync,
 ) -> Result<Instance, LaunchError> {
     if !is_valid_jailer_id(&cfg.workspace_id) {
         return Err(LaunchError::InvalidWorkspaceId(cfg.workspace_id));
